@@ -482,6 +482,114 @@ class WorkbenchNotebookTests(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
 
+    def test_page_cache_eviction_and_bias_note(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_drive = Path(td) / "drive"
+            tmp_scratch = Path(td) / "scratch"
+            ns = load_notebook_namespace(tmp_drive, tmp_scratch)
+
+            cand1 = ns["MODEL_CATALOG"][0]
+            model_dir = ns["MODELS_DRIVE_DIR"] / cand1.drive_subdir
+            model_dir.mkdir(parents=True, exist_ok=True)
+            # 2 MiB para exercitar posix_fadvise e delta em /proc/meminfo Cached
+            (model_dir / cand1.primary_gguf).write_bytes(b"X" * (2 * 1024 * 1024))
+
+            staged = ns["stage_model_to_local_ssd"](cand1)
+            self.assertTrue(staged.exists())
+            evict_log = ns["STAGING_CACHE_EVICTION_LOG"]
+            self.assertIn(cand1.model_id, evict_log)
+            rec = evict_log[cand1.model_id]
+            self.assertIn("posix_fadvise_dontneed", rec["mechanism"])
+            self.assertEqual(rec["fadvise_files_ok"], 1)
+            self.assertTrue((ns["RUN_DIR"] / "staging_cache_eviction.json").exists())
+
+            # Simula cenário sem efeito verificável e confere se o relatório emite a nota de viés a favor do Qwen4
+            ns["STAGING_CACHE_EVICTION_LOG"][cand1.model_id]["verifiable_effect"] = False
+            ns["STAGING_CACHE_EVICTION_LOG"][cand1.model_id]["qwen4_bias_warning"] = True
+            out_paths = ns["generate_workbench_reports"]({}, {})
+            md_txt = out_paths["markdown"].read_text(encoding="utf-8")
+            self.assertIn("Auditoria de Expurgo de Page Cache", md_txt)
+            self.assertIn("Nota de viés a favor do Qwen4", md_txt)
+            summary = json.loads(out_paths["json"].read_text(encoding="utf-8"))
+            self.assertIn(cand1.model_id, summary["staging_cache_eviction"])
+
+    def test_smoke_test_flags_and_health_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_drive = Path(td) / "drive"
+            tmp_scratch = Path(td) / "scratch"
+            ns = load_notebook_namespace(tmp_drive, tmp_scratch)
+
+            # 1) Sem smoke test aprovado, run_wave_1() em modo real deve bloquear antes de qualquer staging
+            self.assertFalse(ns["SMOKE_TEST_PASSED"])
+            with self.assertRaises(RuntimeError) as ctx_block:
+                ns["run_wave_1"](external_urls_by_model=None)
+            self.assertIn("SMOKE_TEST_PASSED", str(ctx_block.exception))
+
+            # Cria um .gguf mínimo no Drive (nenhum download)
+            mini_gguf = ns["MODELS_DRIVE_DIR"] / "mini_smoke.gguf"
+            mini_gguf.write_bytes(b"GGUF_TINY_SMOKE")
+
+            def write_fake_llama_server(name: str, omit_flag: str = "", fail_boot: bool = False) -> Path:
+                all_help_flags = [
+                    "-m", "--host", "--port", "-c", "-np", "-fa", "-ctk", "-ctv",
+                    "--fit", "--fit-target", "--fit-ctx", "--jinja",
+                    "--reasoning-format", "--reasoning-effort", "--perf", "--slots",
+                    "-t", "--cpu-moe", "--lazy-mode",
+                ]
+                shown_flags = [f for f in all_help_flags if f != omit_flag]
+                script = (
+                    f"#!{sys.executable}\n"
+                    "import http.server, json, signal, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "if '--help' in args:\n"
+                    f"    print('usage: llama-server ' + ' '.join({shown_flags!r}))\n"
+                    "    sys.exit(0)\n"
+                    f"if {fail_boot!r}:\n"
+                    "    print('simulated startup failure', file=sys.stderr)\n"
+                    "    sys.exit(2)\n"
+                    "port = int(args[args.index('--port') + 1])\n"
+                    "class H(http.server.BaseHTTPRequestHandler):\n"
+                    "    def log_message(self, *a): pass\n"
+                    "    def do_GET(self):\n"
+                    "        if self.path == '/health':\n"
+                    "            b = b'{\"status\":\"ok\"}'\n"
+                    "            self.send_response(200)\n"
+                    "            self.send_header('Content-Type', 'application/json')\n"
+                    "            self.send_header('Content-Length', str(len(b)))\n"
+                    "            self.end_headers()\n"
+                    "            self.wfile.write(b)\n"
+                    "srv = http.server.HTTPServer(('127.0.0.1', port), H)\n"
+                    "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                    "srv.serve_forever()\n"
+                )
+                p = Path(td) / name
+                p.write_text(script, encoding="utf-8")
+                p.chmod(0o755)
+                return p
+
+            # 2) Falha em (a): flag --lazy-mode ausente no --help
+            bad_help_bin = write_fake_llama_server("fake_llama_bad_help", omit_flag="--lazy-mode")
+            with self.assertRaises(RuntimeError) as ctx_flag:
+                ns["run_binary_smoke_test"](llama_server_bin=bad_help_bin, llama_lib_dir=None, startup_timeout_s=5)
+            self.assertIn("--lazy-mode", str(ctx_flag.exception))
+            self.assertFalse(ns["SMOKE_TEST_PASSED"])
+
+            # 3) Falha em (b): --help ok, mas processo morre antes de responder /health
+            bad_boot_bin = write_fake_llama_server("fake_llama_bad_boot", fail_boot=True)
+            with self.assertRaises(RuntimeError) as ctx_boot:
+                ns["run_binary_smoke_test"](llama_server_bin=bad_boot_bin, llama_lib_dir=None, startup_timeout_s=5)
+            self.assertIn("/health", str(ctx_boot.exception))
+            self.assertFalse(ns["SMOKE_TEST_PASSED"])
+
+            # 4) Caminho feliz: todas as flags presentes no --help + subida /health nos perfis reais
+            good_bin = write_fake_llama_server("fake_llama_good")
+            report = ns["run_binary_smoke_test"](llama_server_bin=good_bin, llama_lib_dir=None, startup_timeout_s=10)
+            self.assertTrue(ns["SMOKE_TEST_PASSED"])
+            self.assertTrue(report["passed"])
+            self.assertEqual(len(report["boot_results"]), 2)  # perfil padrão (Glimmer) + perfil --cpu-moe/--lazy-mode (Qwen4)
+            self.assertTrue((ns["RUN_DIR"] / "smoke_test_report.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

@@ -836,8 +836,86 @@ def resolve_drive_model_files(candidate: ModelCandidate) -> List[Path]:
     return resolved
 
 
+STAGING_CACHE_EVICTION_LOG: Dict[str, Dict[str, Any]] = {}
+
+
+def evict_staged_files_page_cache(staged_files: List[Path]) -> Dict[str, Any]:
+    \"\"\"Expurga do page cache do kernel os arquivos copiados no staging antes de subir o llama-server.
+
+    Usa posix_fadvise(POSIX_FADV_DONTNEED) (funciona sem root no Linux/Colab) e, se permitido,
+    reforça com /proc/sys/vm/drop_caches. Mede Cached em /proc/meminfo antes e depois.
+    \"\"\"
+    mem_before = read_host_meminfo_mib()
+    cached_before_mib = round(mem_before.get("Cached", 0.0), 2)
+    os.sync()
+
+    mechanisms: List[str] = []
+    fadvise_ok = 0
+    fadvise_errors: List[str] = []
+    total_staged_mib = round(sum(p.stat().st_size for p in staged_files if p.exists()) / (1024 * 1024), 2)
+
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        for fpath in staged_files:
+            if not fpath.exists():
+                continue
+            try:
+                fd = os.open(str(fpath), os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    fadvise_ok += 1
+                finally:
+                    os.close(fd)
+            except Exception as exc:
+                fadvise_errors.append(f"{fpath.name}: {exc}")
+        if fadvise_ok > 0:
+            mechanisms.append("posix_fadvise_dontneed")
+    else:
+        fadvise_errors.append("os.posix_fadvise(POSIX_FADV_DONTNEED) indisponível nesta plataforma")
+
+    drop_caches = Path("/proc/sys/vm/drop_caches")
+    drop_caches_ok = False
+    if os.geteuid() == 0 and drop_caches.exists():
+        try:
+            drop_caches.write_text("1\\n", encoding="utf-8")
+            drop_caches_ok = True
+            mechanisms.append("drop_caches")
+        except Exception:
+            pass
+
+    mem_after = read_host_meminfo_mib()
+    cached_after_mib = round(mem_after.get("Cached", 0.0), 2)
+    cached_delta_mib = round(cached_before_mib - cached_after_mib, 2)
+    mechanism_str = "+".join(mechanisms) if mechanisms else "none"
+    verifiable_effect = cached_delta_mib > 0.0
+    bias_warning = (mechanism_str == "none") or (total_staged_mib >= 1.0 and not verifiable_effect)
+
+    record = {
+        "mechanism": mechanism_str,
+        "fadvise_files_ok": fadvise_ok,
+        "fadvise_errors": fadvise_errors,
+        "drop_caches_ok": drop_caches_ok,
+        "total_staged_mib": total_staged_mib,
+        "cached_before_mib": cached_before_mib,
+        "cached_after_mib": cached_after_mib,
+        "cached_delta_mib": cached_delta_mib,
+        "verifiable_effect": verifiable_effect,
+        "qwen4_bias_warning": bias_warning,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    print(
+        f"[CACHE EVICT] mecanismo={mechanism_str} | Cached: {cached_before_mib:.1f} -> {cached_after_mib:.1f} MiB "
+        f"(delta={cached_delta_mib:+.1f} MiB, efeito_verificavel={verifiable_effect})"
+    )
+    if bias_warning:
+        print(
+            "[AVISO VIÉS QWEN4] Expurgo de page cache sem redução verificável em /proc/meminfo Cached; "
+            "a tabela N-gram do Qwen4 pode se beneficiar de cache pré-aquecido fora do cgroup."
+        )
+    return record
+
+
 def stage_model_to_local_ssd(candidate: ModelCandidate) -> Path:
-    \"\"\"Copia apenas o modelo ativo do Google Drive FUSE para /content SSD, evitando page-faults de rede via mmap.\"\"\"
+    \"\"\"Copia apenas o modelo ativo do Google Drive FUSE para /content SSD e expurga o page cache antes da subida.\"\"\"
     global STAGING_IO_SECONDS
     cleanup_staged_models()
     src_files = resolve_drive_model_files(candidate)
@@ -852,8 +930,10 @@ def stage_model_to_local_ssd(candidate: ModelCandidate) -> Path:
         )
 
     t0 = time.time()
+    staged_paths: List[Path] = []
     for src in src_files:
         dst = target_dir / src.name
+        staged_paths.append(dst)
         if src.resolve() == dst.resolve():
             continue
         print(f"[STAGING] Copiando {src.name} ({src.stat().st_size/1e9:.2f} GB) do Drive para SSD local ...")
@@ -863,6 +943,12 @@ def stage_model_to_local_ssd(candidate: ModelCandidate) -> Path:
     STAGING_IO_SECONDS += dt_s
     mb_s = (total_bytes / 1e6) / max(dt_s, 0.001)
     print(f"[STAGING CONCLUÍDO] {total_bytes/1e9:.2f} GB preparados em {dt_s:.1f}s ({mb_s:.1f} MB/s).")
+
+    evict_info = evict_staged_files_page_cache(staged_paths)
+    STAGING_CACHE_EVICTION_LOG[candidate.model_id] = evict_info
+    evict_log_path = RUN_DIR / "staging_cache_eviction.json"
+    evict_log_path.write_text(json.dumps(STAGING_CACHE_EVICTION_LOG, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.sync()
     return target_dir / candidate.primary_gguf
 
 
@@ -878,6 +964,38 @@ def cleanup_staged_models() -> None:
             drop_caches.write_text("1\\n", encoding="utf-8")
         except Exception:
             pass
+
+
+def build_llama_server_cmd(
+    llama_server_bin: Path,
+    model_path: Path,
+    candidate: ModelCandidate,
+    fit_target_mib: int,
+    port: int = SERVER_PORT,
+    ctx_size: int = CTX_SIZE,
+) -> List[str]:
+    \"\"\"Constrói a linha de comando única do llama-server (usada tanto no smoke test quanto na bancada).\"\"\"
+    return [
+        str(llama_server_bin),
+        "-m", str(model_path),
+        "--host", SERVER_HOST,
+        "--port", str(port),
+        "-c", str(ctx_size),
+        "-np", "1",
+        "-fa", "on",
+        "-ctk", KV_CACHE_TYPE,
+        "-ctv", KV_CACHE_TYPE,
+        "--fit", "on",
+        "--fit-target", str(fit_target_mib),
+        "--fit-ctx", str(ctx_size),
+        "--jinja",
+        "--reasoning-format", "auto",
+        "--reasoning-effort", REASONING_EFFORT,
+        "--perf",
+        "--slots",
+        "-t", str(CPU_THREADS),
+        *candidate.extra_server_args,
+    ]
 
 
 class LlamaServerSession:
@@ -913,27 +1031,14 @@ class LlamaServerSession:
         env = VRAM_LIMITER.build_env(extra_ld_path=self.llama_lib_dir)
         self.fit_target_mib, self.visible_cuda_info = VRAM_LIMITER.compute_fit_target_mib(env)
 
-        cmd = [
-            str(self.llama_server_bin),
-            "-m", str(self.staged_gguf),
-            "--host", SERVER_HOST,
-            "--port", str(SERVER_PORT),
-            "-c", str(CTX_SIZE),
-            "-np", "1",
-            "-fa", "on",
-            "-ctk", KV_CACHE_TYPE,
-            "-ctv", KV_CACHE_TYPE,
-            "--fit", "on",
-            "--fit-target", str(self.fit_target_mib),
-            "--fit-ctx", str(CTX_SIZE),
-            "--jinja",
-            "--reasoning-format", "auto",
-            "--reasoning-effort", REASONING_EFFORT,
-            "--perf",
-            "--slots",
-            "-t", str(CPU_THREADS),
-            *self.candidate.extra_server_args,
-        ]
+        cmd = build_llama_server_cmd(
+            llama_server_bin=self.llama_server_bin,
+            model_path=self.staged_gguf,
+            candidate=self.candidate,
+            fit_target_mib=self.fit_target_mib,
+            port=SERVER_PORT,
+            ctx_size=CTX_SIZE,
+        )
         print(f"[LLAMA-SERVER] Subindo {self.candidate.display_name} ...")
         print(f"  Comando : {' '.join(cmd)}")
         print(f"  VRAM visível: {self.visible_cuda_info} -> --fit-target {self.fit_target_mib} MiB")
@@ -1032,6 +1137,227 @@ class LlamaServerSession:
 
 
 print(f"Catálogo carregado com {len(MODEL_CATALOG)} modelos (1ª leva: 2 modelos; 2ª leva: 1 opcional + 1 excluído da velocidade/opcional qualidade).")
+"""
+
+CELL_5B_SMOKE_TEST = """
+# ==============================================================================
+# CÉLULA 5B — SMOKE TEST DO BINÁRIO REAL (FLAGS --help + SUBIDA /health ANTES DE MEDIR)
+# ==============================================================================
+# Valida ANTES de qualquer staging ou medição:
+#   (a) cada flag CLI usada por todos os candidatos existe no `--help` do binário `llama-server` real;
+#   (b) o `llama-server` sobe por poucos segundos com os argumentos reais de cada perfil de candidato
+#       usando `HERMES_SMOKE_GGUF` ou o menor `.gguf` já presente no Drive/disco (sem baixar nada),
+#       responde HTTP 200 em `/health` e é derrubado em seguida.
+# Se qualquer verificação falhar, levanta erro claro e impede a execução das medições.
+
+SMOKE_TEST_PASSED: bool = False
+SMOKE_TEST_REPORT: Dict[str, Any] = {}
+
+
+def extract_cli_flags(cmd: List[str]) -> List[str]:
+    \"\"\"Extrai todas as flags CLI únicas (tokens começando com '-') de um comando do llama-server.\"\"\"
+    seen: List[str] = []
+    for tok in cmd[1:]:
+        if tok.startswith("-") and tok not in seen:
+            seen.append(tok)
+    return seen
+
+
+def validate_flags_against_help(
+    llama_server_bin: Path,
+    llama_lib_dir: Optional[Path],
+    flags: List[str],
+) -> Dict[str, Any]:
+    \"\"\"Executa `llama-server --help` e garante que todas as flags usadas existem no binário real.\"\"\"
+    env = os.environ.copy()
+    if llama_lib_dir is not None:
+        prev = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = f"{llama_lib_dir}:{prev}" if prev else str(llama_lib_dir)
+
+    proc = subprocess.run(
+        [str(llama_server_bin), "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    help_text = (proc.stdout or "") + "\\n" + (proc.stderr or "")
+    if not help_text.strip():
+        raise RuntimeError(
+            f"SMOKE TEST FALHOU: `{llama_server_bin} --help` não retornou saída (rc={proc.returncode})."
+        )
+
+    missing: List[str] = []
+    for flag in flags:
+        pattern = r"(?<![A-Za-z0-9_-])" + re.escape(flag) + r"(?![A-Za-z0-9_-])"
+        if re.search(pattern, help_text) is None:
+            missing.append(flag)
+
+    if missing:
+        raise RuntimeError(
+            f"SMOKE TEST FALHOU: flags incompatíveis/ausentes no `--help` de `{llama_server_bin}`: {missing}. "
+            "Corrija os argumentos antes de gastar cota de GPU."
+        )
+    return {"checked_flags": flags, "missing_flags": [], "help_rc": proc.returncode}
+
+
+def find_smallest_available_gguf() -> Optional[Path]:
+    \"\"\"Localiza um GGUF mínimo (HERMES_SMOKE_GGUF) ou o menor .gguf já presente no Drive/scratch, sem baixar nada.\"\"\"
+    override = os.environ.get("HERMES_SMOKE_GGUF")
+    if override:
+        p = Path(override).expanduser().resolve()
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"HERMES_SMOKE_GGUF aponta para arquivo inexistente: {p}")
+
+    candidates_found: List[Path] = []
+    for root in (MODELS_DRIVE_DIR, LOCAL_SCRATCH_ROOT):
+        if root.exists():
+            for f in root.rglob("*.gguf"):
+                if f.is_file() and f.stat().st_size > 0 and "00002-of-" not in f.name:
+                    candidates_found.append(f)
+    if not candidates_found:
+        return None
+    candidates_found.sort(key=lambda p: p.stat().st_size)
+    return candidates_found[0]
+
+
+def run_binary_smoke_test(
+    llama_server_bin: Optional[Path] = None,
+    llama_lib_dir: Optional[Path] = None,
+    smoke_gguf: Optional[Path] = None,
+    candidates: Optional[List[ModelCandidate]] = None,
+    startup_timeout_s: int = 90,
+) -> Dict[str, Any]:
+    \"\"\"Executa (a) checagem de flags em --help e (b) subida real /health para cada perfil de candidato.\"\"\"
+    global SMOKE_TEST_PASSED, SMOKE_TEST_REPORT
+    SMOKE_TEST_PASSED = False
+
+    if llama_server_bin is None:
+        llama_server_bin, llama_lib_dir = ensure_llama_cpp_binary()
+
+    active_candidates = candidates if candidates is not None else [c for c in MODEL_CATALOG if not c.excluded_from_speed]
+    if not active_candidates:
+        raise RuntimeError("SMOKE TEST FALHOU: nenhum candidato ativo encontrado em MODEL_CATALOG.")
+
+    # (a) Verifica todas as flags usadas por todos os candidatos contra --help
+    all_flags: List[str] = []
+    for cand in active_candidates:
+        sample_cmd = build_llama_server_cmd(
+            llama_server_bin=llama_server_bin,
+            model_path=Path("dummy.gguf"),
+            candidate=cand,
+            fit_target_mib=1024,
+            port=SERVER_PORT + 10,
+        )
+        for fl in extract_cli_flags(sample_cmd):
+            if fl not in all_flags:
+                all_flags.append(fl)
+
+    help_check = validate_flags_against_help(llama_server_bin, llama_lib_dir, all_flags)
+    print(f"[SMOKE TEST (a) OK] Todas as {len(all_flags)} flags confirmadas em --help: {', '.join(all_flags)}")
+
+    # (b) Sobe llama-server por poucos segundos com os argumentos reais de cada perfil distinto de candidato
+    gguf_path = smoke_gguf or find_smallest_available_gguf()
+    if gguf_path is None or not gguf_path.exists():
+        raise FileNotFoundError(
+            "SMOKE TEST FALHOU: nenhum arquivo .gguf mínimo ou de candidato encontrado em "
+            f"{MODELS_DRIVE_DIR} (nem em HERMES_SMOKE_GGUF). Baixe ao menos um modelo para o Drive "
+            "(ou aponte HERMES_SMOKE_GGUF) antes de rodar o smoke test."
+        )
+
+    env = VRAM_LIMITER.build_env(extra_ld_path=llama_lib_dir)
+    fit_target_mib, visible_cuda = VRAM_LIMITER.compute_fit_target_mib(env)
+
+    # Deduplica por assinatura de extra_server_args para validar todos os perfis reais sem redundância
+    profiles_to_boot: List[ModelCandidate] = []
+    seen_extra: set[Tuple[str, ...]] = set()
+    for cand in active_candidates:
+        key = tuple(cand.extra_server_args)
+        if key not in seen_extra:
+            seen_extra.add(key)
+            profiles_to_boot.append(cand)
+
+    boot_results: List[Dict[str, Any]] = []
+    smoke_port = SERVER_PORT + 10
+    health_url = f"http://{SERVER_HOST}:{smoke_port}/health"
+
+    for cand in profiles_to_boot:
+        cmd = build_llama_server_cmd(
+            llama_server_bin=llama_server_bin,
+            model_path=gguf_path,
+            candidate=cand,
+            fit_target_mib=fit_target_mib,
+            port=smoke_port,
+            ctx_size=CTX_SIZE,
+        )
+        log_file = RUN_DIR / f"smoke_test_{cand.model_id}.log"
+        t0 = time.perf_counter()
+        print(f"[SMOKE TEST (b)] Subindo perfil '{cand.model_id}' ({gguf_path.name}) em :{smoke_port} ...")
+        with log_file.open("w", encoding="utf-8") as lh:
+            proc = subprocess.Popen(cmd, env=env, stdout=lh, stderr=subprocess.STDOUT, text=True)
+            ready = False
+            try:
+                deadline = time.time() + startup_timeout_s
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        break
+                    try:
+                        with urllib.request.urlopen(health_url, timeout=2) as resp:
+                            if resp.status == 200:
+                                ready = True
+                                break
+                    except Exception:
+                        pass
+                    time.sleep(0.25)
+            finally:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+
+        elapsed_s = round(time.perf_counter() - t0, 2)
+        if not ready:
+            tail = "\\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-40:])
+            raise RuntimeError(
+                f"SMOKE TEST FALHOU: llama-server não respondeu /health em {startup_timeout_s}s para o perfil "
+                f"'{cand.model_id}' (rc={proc.returncode}). Comando: {' '.join(cmd)}\\nLog:\\n{tail}"
+            )
+        print(f"  [OK] Perfil '{cand.model_id}' respondeu /health em {elapsed_s}s e foi encerrado.")
+        boot_results.append({
+            "profile_model_id": cand.model_id,
+            "extra_server_args": cand.extra_server_args,
+            "smoke_gguf": str(gguf_path),
+            "startup_seconds": elapsed_s,
+            "health_ok": True,
+        })
+
+    SMOKE_TEST_PASSED = True
+    SMOKE_TEST_REPORT = {
+        "passed": True,
+        "llama_server_bin": str(llama_server_bin),
+        "visible_cuda": visible_cuda,
+        "fit_target_mib": fit_target_mib,
+        "help_check": help_check,
+        "boot_results": boot_results,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    smoke_path = RUN_DIR / "smoke_test_report.json"
+    smoke_path.write_text(json.dumps(SMOKE_TEST_REPORT, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.sync()
+    print(f"[SMOKE TEST APROVADO] Relatório salvo em {smoke_path}.")
+    return SMOKE_TEST_REPORT
+
+
+if os.environ.get("HERMES_SKIP_AUTORUN", "0") != "1":
+    run_binary_smoke_test()
+else:
+    print("Smoke test pronto (HERMES_SKIP_AUTORUN=1): chame run_binary_smoke_test() explicitamente.")
 """
 
 CELL_6_SPEED = """
@@ -2264,6 +2590,11 @@ def execute_candidate_pipeline(
 
 
 def run_wave_1(external_urls_by_model: Optional[Dict[str, str]] = None) -> None:
+    if external_urls_by_model is None and not SMOKE_TEST_PASSED:
+        raise RuntimeError(
+            "ABORTADO: o smoke test da Célula 5B ainda não foi aprovado (SMOKE_TEST_PASSED=False). "
+            "Execute a Célula 5B para validar flags (--help) e subida /health antes de iniciar staging ou medições."
+        )
     VRAM_LIMITER.start()
     RAM_CONTROLLER.start()
     print(f"[LIMITER VRAM] {VRAM_LIMITER.status_note}")
@@ -2405,6 +2736,38 @@ def generate_workbench_reports(
             f"`{n_pass} / {n_det} / {n_fail}` | `{TRANSCRIPTS_OUT_DIR}` |"
         )
 
+    eviction_log: Dict[str, Dict[str, Any]] = dict(STAGING_CACHE_EVICTION_LOG)
+    evict_disk_path = RUN_DIR / "staging_cache_eviction.json"
+    if not eviction_log and evict_disk_path.exists():
+        eviction_log = json.loads(evict_disk_path.read_text(encoding="utf-8"))
+
+    if eviction_log:
+        md_lines.extend([
+            "",
+            "### Auditoria de Expurgo de Page Cache (Staging -> Servidor)",
+            "",
+            "| Modelo | Mecanismo | `Cached` antes (MiB) | `Cached` depois (MiB) | Delta liberado (MiB) | Efeito verificável |",
+            "|---|---|---:|---:|---:|---|",
+        ])
+        any_bias_risk = False
+        for mid, ev in eviction_log.items():
+            disp = next((c.display_name for c in MODEL_CATALOG if c.model_id == mid), mid)
+            eff = "sim" if ev.get("verifiable_effect") else "não"
+            if ev.get("qwen4_bias_warning") or ev.get("mechanism") == "none":
+                any_bias_risk = True
+            md_lines.append(
+                f"| {disp} | `{ev.get('mechanism', 'none')}` | `{ev.get('cached_before_mib', 0.0):.1f}` | "
+                f"`{ev.get('cached_after_mib', 0.0):.1f}` | `{ev.get('cached_delta_mib', 0.0):+.1f}` | `{eff}` |"
+            )
+        if any_bias_risk:
+            md_lines.append("")
+            md_lines.append(
+                "> **Nota de viés a favor do Qwen4 (régua `1,0`):** o expurgo de page cache após o staging não "
+                "produziu redução verificável em `/proc/meminfo` (`Cached`) ou nenhum mecanismo teve permissão no "
+                "container. Páginas da tabela N-gram do Qwen4 podem ter permanecido aquecidas fora do cgroup de 14 GiB, "
+                "favorecendo artificialmente a régua `1,0`."
+            )
+
     report_md_path = RUN_DIR / "RELATORIO_BANCADA.md"
     speed_csv_path = RUN_DIR / "frente1_velocidade_relativa.csv"
     summary_json_path = RUN_DIR / "resumo_completo.json"
@@ -2425,6 +2788,7 @@ def generate_workbench_reports(
                     ]
                     for mid, eps in quality_results.items()
                 },
+                "staging_cache_eviction": eviction_log,
                 "excluded_models": [
                     {"model_id": c.model_id, "display_name": c.display_name, "reason": c.exclusion_reason}
                     for c in excluded
@@ -2581,6 +2945,7 @@ def build_notebook_dict() -> Dict[str, Any]:
         code_cell("cell-03-hardware-limiters", CELL_3_LIMITERS),
         code_cell("cell-04-llama-cpp-provision", CELL_4_ENGINE),
         code_cell("cell-05-catalog-staging-server", CELL_5_CATALOG_SERVER),
+        code_cell("cell-05b-smoke-test-flags", CELL_5B_SMOKE_TEST),
         code_cell("cell-06-frente1-speed", CELL_6_SPEED),
         code_cell("cell-07-frente2-agentic-tests", CELL_7_QUALITY),
         code_cell("cell-08-run-wave1", CELL_8_RUN_WAVE1),

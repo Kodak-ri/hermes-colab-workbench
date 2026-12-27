@@ -109,6 +109,7 @@ import mmap
 import os
 import platform
 import re
+import select
 import shutil
 import signal
 import socket
@@ -133,15 +134,16 @@ ALLOW_NON_T4_GPU: bool = os.environ.get("HERMES_ALLOW_NON_T4_GPU", "0") == "1"
 RESUME_COMPLETED_RUNS: bool = os.environ.get("HERMES_RESUME_COMPLETED", "1") == "1"
 
 # --- Orçamento do hardware real (Bazzite: RTX 3060 Ti 8 GB + 16 GB DDR4) ---
-VRAM_CAP_MIB: int = int(os.environ.get("HERMES_VRAM_CAP_MIB", "7168"))          # ~7,0 GiB teto duro
-VRAM_FIT_BUDGET_MIB: int = int(os.environ.get("HERMES_VRAM_FIT_MIB", "6900"))   # margem p/ contexto CUDA + scratch
-RAM_CAP_MIB: int = int(os.environ.get("HERMES_RAM_CAP_MIB", "14336"))           # ~14,0 GiB úteis p/ modelo + page cache
-KERNEL_SAFETY_MIB: int = int(os.environ.get("HERMES_KERNEL_SAFETY_MIB", "640")) # reserva p/ kernel Python/Colab não morrer
-CTX_SIZE: int = int(os.environ.get("HERMES_CTX_SIZE", "65536"))                 # 64K contexto
+VRAM_CAP_MIB: int = int(os.environ.get("HERMES_VRAM_CAP_MIB", "7168"))            # ~7,0 GiB teto duro
+VRAM_FIT_BUDGET_MIB: int = int(os.environ.get("HERMES_VRAM_FIT_MIB", "6900"))     # margem p/ contexto CUDA + scratch
+RAM_CAP_MIB: int = int(os.environ.get("HERMES_RAM_CAP_MIB", "14336"))             # ~14,0 GiB úteis p/ modelo + page cache
+KERNEL_SAFETY_MIB: int = int(os.environ.get("HERMES_KERNEL_SAFETY_MIB", "2048"))  # reserva real (2 GiB) p/ Colab/Python/FUSE não morrerem
+CTX_SIZE: int = int(os.environ.get("HERMES_CTX_SIZE", "65536"))                   # 64K contexto
 KV_CACHE_TYPE: str = os.environ.get("HERMES_KV_CACHE_TYPE", "q8_0")
 CPU_THREADS: int = int(os.environ.get("HERMES_CPU_THREADS", str(min(6, os.cpu_count() or 4))))
 SERVER_HOST: str = "127.0.0.1"
 SERVER_PORT: int = int(os.environ.get("HERMES_SERVER_PORT", "8089"))
+SMOKE_TEST_TIMEOUT_S: int = int(os.environ.get("HERMES_SMOKE_TIMEOUT_S", "600"))  # teto seguro p/ carregamento inicial via FUSE
 
 # --- Parâmetros da Frente 1 (Velocidade Relativa) ---
 SPEED_REPS: int = int(os.environ.get("HERMES_SPEED_REPS", "3"))
@@ -375,111 +377,267 @@ class CudaMpsLimiter:
 
 
 class RamCapController:
-    \"\"\"Trava a RAM física utilizável (RSS + page cache de mmap) em ~14 GiB via cgroup v2 ou processo-balão.\"\"\"
+    \"\"\"Trava a RAM utilizável em ~14 GiB via cgroup v2 (preferencial) ou balão gradual seguro (fail-closed).
 
-    def __init__(self, target_usable_mib: int = RAM_CAP_MIB, kernel_safety_mib: int = KERNEL_SAFETY_MIB) -> None:
+    Nunca usa mlock() (que trava páginas como Unevictable e dispara o OOM-killer/watchdog do Colab)
+    e nunca cai silenciosamente para medição sem teto: se não conseguir garantir ~14 GiB com folga de
+    segurança para o kernel, limpa tudo e levanta RuntimeError diagnosticável para abortar a leva.
+    \"\"\"
+
+    def __init__(
+        self,
+        target_usable_mib: int = RAM_CAP_MIB,
+        kernel_safety_mib: int = KERNEL_SAFETY_MIB,
+        step_mib: int = 128,
+        startup_timeout_s: float = 90.0,
+        meminfo_reader: Optional[Callable[[], Dict[str, float]]] = None,
+    ) -> None:
         self.target_usable_mib = target_usable_mib
         self.kernel_safety_mib = kernel_safety_mib
+        self.step_mib = max(16, int(step_mib))
+        self.startup_timeout_s = float(startup_timeout_s)
+        self._read_meminfo = meminfo_reader or read_host_meminfo_mib
         self.mode: str = "inactive"
         self.cgroup_dir: Optional[Path] = None
         self.balloon_proc: Optional[subprocess.Popen[str]] = None
         self.balloon_locked_mib: int = 0
         self.status_note: str = "não inicializado"
 
-    def start(self) -> None:
-        # 1) Tenta cgroup v2 dedicado (limita RSS + file page cache do grupo em exatamente 14 GiB)
+    @staticmethod
+    def _discover_cgroup_v2_parents() -> List[Path]:
+        parents: List[Path] = []
         cg_root = Path("/sys/fs/cgroup")
-        if cg_root.exists() and os.access(cg_root, os.W_OK):
-            candidate = cg_root / f"hermes_bench_{os.getpid()}"
+        proc_cg = Path("/proc/self/cgroup")
+        if proc_cg.exists():
+            try:
+                for line in proc_cg.read_text(encoding="utf-8").splitlines():
+                    # cgroup v2 unified hierarchy line: "0::/some/path"
+                    if line.startswith("0::"):
+                        rel = line.split("::", 1)[1].strip().lstrip("/")
+                        cur_dir = (cg_root / rel) if rel else cg_root
+                        if cur_dir.exists() and cur_dir not in parents:
+                            parents.append(cur_dir)
+            except Exception:
+                pass
+        if cg_root.exists() and cg_root not in parents:
+            parents.append(cg_root)
+        return parents
+
+    def _try_enable_cgroup_v2(self) -> Tuple[bool, str]:
+        target_bytes = str(self.target_usable_mib * 1024 * 1024)
+        errors: List[str] = []
+        for parent in self._discover_cgroup_v2_parents():
+            if not os.access(parent, os.W_OK):
+                errors.append(f"{parent}: sem permissão de escrita")
+                continue
+            candidate = parent / f"hermes_bench_{os.getpid()}"
             try:
                 candidate.mkdir(exist_ok=True)
-                (candidate / "memory.max").write_text(str(self.target_usable_mib * 1024 * 1024), encoding="utf-8")
+                mem_max = candidate / "memory.max"
+                if not mem_max.exists():
+                    # Tenta habilitar controlador memory no pai se permitido
+                    subtree = parent / "cgroup.subtree_control"
+                    if subtree.exists() and os.access(subtree, os.W_OK):
+                        try:
+                            subtree.write_text("+memory\\n", encoding="utf-8")
+                        except Exception:
+                            pass
+                mem_max.write_text(target_bytes, encoding="utf-8")
+                readback = mem_max.read_text(encoding="utf-8").strip()
+                if readback != target_bytes:
+                    raise OSError(f"memory.max readback divergente ({readback} != {target_bytes})")
                 swap_max = candidate / "memory.swap.max"
                 if swap_max.exists():
-                    swap_max.write_text("0", encoding="utf-8")
+                    try:
+                        swap_max.write_text("0", encoding="utf-8")
+                    except Exception:
+                        pass
                 self.cgroup_dir = candidate
                 self.mode = "cgroup_v2"
-                self.status_note = f"cgroup v2 ativo em {candidate} (memory.max={self.target_usable_mib} MiB)"
-                return
-            except Exception:
+                self.status_note = f"cgroup v2 ativo em {candidate} (memory.max={self.target_usable_mib} MiB verificado)"
+                return True, self.status_note
+            except Exception as exc:
+                errors.append(f"{candidate}: {exc}")
                 if candidate.exists():
                     try:
                         candidate.rmdir()
                     except OSError:
                         pass
+        return False, "; ".join(errors) if errors else "cgroup v2 indisponível"
 
-        # 2) Fallback: Processo-balão de páginas anônimas tocadas (em VM Colab High-RAM sem swap, retém o excedente)
-        mem = read_host_meminfo_mib()
-        avail_mib = mem.get("MemAvailable", 0.0)
-        excess_mib = int(avail_mib - self.target_usable_mib - self.kernel_safety_mib)
+    def _cleanup_balloon_proc(self, proc: Optional[subprocess.Popen[str]]) -> None:
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+    def start(self, force_balloon_max_mib: Optional[int] = None) -> None:
+        self.stop()
+        # 1) Preferência absoluta: cgroup v2 memory.max real (zero alocação de balão)
+        cg_ok, cg_diag = self._try_enable_cgroup_v2()
+        if cg_ok:
+            return
+
+        # 2) Fallback: balão gradual em passos pequenos, sem mlock(), checando MemAvailable a cada passo
+        mem = self._read_meminfo()
+        avail_mib = float(mem.get("MemAvailable", 0.0))
+        safety_floor_mib = int(self.target_usable_mib + self.kernel_safety_mib)
+        excess_mib = int(avail_mib - safety_floor_mib)
+
         if excess_mib < 256:
             self.mode = "native_budget"
             self.status_note = (
-                f"MemAvailable atual ({avail_mib:.0f} MiB) já está dentro/abaixo do teto alvo "
-                f"({self.target_usable_mib} MiB + {self.kernel_safety_mib} MiB reserva); balão desnecessário."
+                f"MemAvailable atual ({avail_mib:.0f} MiB) já está dentro do teto alvo + margem "
+                f"({self.target_usable_mib} + {self.kernel_safety_mib} = {safety_floor_mib} MiB); "
+                f"balão desnecessário (cgroup v2: {cg_diag})."
             )
             return
 
+        # Limite de segurança contra estouro: nunca permite alocar mais do que (avail_mib - safety_floor_mib)
+        # nem mais que force_balloon_max_mib (usado também em testes offline para simular estouro controlado).
+        max_allowed_balloon_mib = max(0, int(avail_mib - safety_floor_mib))
+        if force_balloon_max_mib is not None:
+            max_allowed_balloon_mib = min(max_allowed_balloon_mib, max(0, int(force_balloon_max_mib)))
+
+        if max_allowed_balloon_mib < excess_mib:
+            self.mode = "aborted"
+            self.status_note = (
+                f"ABORTADO: cgroup v2 indisponível ({cg_diag}) e balão seguro (teto={max_allowed_balloon_mib} MiB) "
+                f"não cobre o excedente necessário ({excess_mib} MiB) sem invadir a margem de segurança do kernel."
+            )
+            raise RuntimeError(self.status_note)
+
+        # Script do processo-balão: aloca gradualmente em passos de step_mib SEM mlock(),
+        # re-verificando MemAvailable antes de cada passo e abortando limpo em qualquer risco de OOM.
         balloon_script = (
-            "import ctypes, mmap, signal, sys, time\\n"
+            "import signal, sys, time\\n"
             "target_mib = int(sys.argv[1])\\n"
-            "chunk_mib = 64\\n"
+            "step_mib = int(sys.argv[2])\\n"
+            "safety_floor_mib = int(sys.argv[3])\\n"
+            "max_cap_mib = int(sys.argv[4])\\n"
+            "def read_avail_mib():\\n"
+            "    with open('/proc/meminfo', 'r', encoding='utf-8') as f:\\n"
+            "        for ln in f:\\n"
+            "            if ln.startswith('MemAvailable:'):\\n"
+            "                return float(ln.split()[1]) / 1024.0\\n"
+            "    return 0.0\\n"
             "chunks = []\\n"
-            "libc = None\\n"
-            "try:\\n"
-            "    libc = ctypes.CDLL('libc.so.6')\\n"
-            "except Exception:\\n"
-            "    pass\\n"
             "allocated = 0\\n"
-            "while allocated < target_mib:\\n"
-            "    take = min(chunk_mib, target_mib - allocated)\\n"
-            "    size_b = take * 1048576\\n"
-            "    buf = mmap.mmap(-1, size_b, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)\\n"
-            "    for off in range(0, size_b, 4096):\\n"
-            "        buf[off] = 1\\n"
-            "    if libc is not None:\\n"
-            "        try:\\n"
-            "            addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))\\n"
-            "            libc.mlock(ctypes.c_void_p(addr), ctypes.c_size_t(size_b))\\n"
-            "        except Exception:\\n"
-            "            pass\\n"
-            "    chunks.append(buf)\\n"
-            "    allocated += take\\n"
+            "try:\\n"
+            "    while allocated < target_mib:\\n"
+            "        take = min(step_mib, target_mib - allocated)\\n"
+            "        if allocated + take > max_cap_mib:\\n"
+            "            print(f'BALLOON_ABORT excedeu_teto_seguro allocated={allocated} max_cap={max_cap_mib}', flush=True)\\n"
+            "            chunks.clear()\\n"
+            "            sys.exit(3)\\n"
+            "        cur_avail = read_avail_mib()\\n"
+            "        if cur_avail - take < safety_floor_mib:\\n"
+            "            print(f'BALLOON_ABORT margem_insuficiente avail={cur_avail:.0f} floor={safety_floor_mib} allocated={allocated}', flush=True)\\n"
+            "            chunks.clear()\\n"
+            "            sys.exit(4)\\n"
+            "        # bytearray preenchido com b'\\\\x01' (sem mlock!) commita páginas físicas em C rapidamente\\n"
+            "        chunks.append(bytearray(b'\\\\x01') * (take * 1048576))\\n"
+            "        allocated += take\\n"
+            "        if allocated % (step_mib * 8) == 0 or allocated >= target_mib:\\n"
+            "            print(f'BALLOON_STEP allocated={allocated} target={target_mib} avail={read_avail_mib():.0f}', flush=True)\\n"
+            "        time.sleep(0.02)\\n"
+            "except MemoryError:\\n"
+            "    print(f'BALLOON_ABORT MemoryError allocated={allocated}', flush=True)\\n"
+            "    chunks.clear()\\n"
+            "    sys.exit(5)\\n"
+            "except Exception as exc:\\n"
+            "    print(f'BALLOON_ABORT exception={exc} allocated={allocated}', flush=True)\\n"
+            "    chunks.clear()\\n"
+            "    sys.exit(6)\\n"
             "print(f'BALLOON_READY {allocated}', flush=True)\\n"
             "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\\n"
             "while True:\\n"
             "    time.sleep(5)\\n"
         )
+
+        print(
+            f"[LIMITER RAM] cgroup v2 indisponível ({cg_diag}). "
+            f"Iniciando balão gradual seguro: alvo={excess_mib} MiB em passos de {self.step_mib} MiB "
+            f"(piso livre preservado >= {safety_floor_mib} MiB, sem mlock) ..."
+        )
         proc = subprocess.Popen(
-            [sys.executable, "-c", balloon_script, str(excess_mib)],
+            [
+                sys.executable, "-c", balloon_script,
+                str(excess_mib), str(self.step_mib), str(safety_floor_mib), str(max_allowed_balloon_mib),
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        deadline = time.time() + 45.0
+
+        deadline = time.time() + self.startup_timeout_s
         ready_line = ""
+        abort_line = ""
         while time.time() < deadline:
+            if proc.stdout is not None:
+                rlist, _, _ = select.select([proc.stdout], [], [], 0.5)
+                if rlist:
+                    line = proc.stdout.readline().strip()
+                    if line:
+                        if line.startswith("BALLOON_READY"):
+                            ready_line = line
+                            break
+                        if line.startswith("BALLOON_ABORT"):
+                            abort_line = line
+                            break
+                        if line.startswith("BALLOON_STEP"):
+                            print(f"  [LIMITER RAM] {line}")
             if proc.poll() is not None:
+                if proc.stdout is not None:
+                    for rem in proc.stdout.read().splitlines():
+                        rem = rem.strip()
+                        if rem.startswith("BALLOON_READY"):
+                            ready_line = rem
+                        elif rem.startswith("BALLOON_ABORT"):
+                            abort_line = rem
                 break
-            line = proc.stdout.readline().strip() if proc.stdout else ""
-            if line.startswith("BALLOON_READY"):
-                ready_line = line
-                break
-        if ready_line:
+
+        if ready_line and proc.poll() is None:
+            after_avail = float(self._read_meminfo().get("MemAvailable", 0.0))
+            if after_avail > (safety_floor_mib + 1024):
+                self._cleanup_balloon_proc(proc)
+                self.mode = "aborted"
+                self.status_note = (
+                    f"ABORTADO: após o balão ({excess_mib} MiB), MemAvailable continuou em {after_avail:.0f} MiB "
+                    f"(acima do teto + margem {safety_floor_mib} MiB). Medição abortada para não rodar fora do orçamento de 14 GiB."
+                )
+                raise RuntimeError(self.status_note)
             self.balloon_proc = proc
             self.balloon_locked_mib = excess_mib
             self.mode = "ram_balloon"
-            after_avail = read_host_meminfo_mib().get("MemAvailable", 0.0)
             self.status_note = (
-                f"Balão de RAM ativo ({excess_mib} MiB retidos); MemAvailable restante p/ modelo + mmap = {after_avail:.0f} MiB"
+                f"Balão gradual ativo ({excess_mib} MiB em passos de {self.step_mib} MiB, sem mlock); "
+                f"MemAvailable restante p/ modelo + sistema = {after_avail:.0f} MiB"
             )
-        else:
+            return
+
+        # Qualquer falha, abort ou timeout: mata o balão imediatamente e aborta a leva de forma limpa (fail-closed)
+        stderr_tail = ""
+        self._cleanup_balloon_proc(proc)
+        if proc.stderr is not None:
             try:
-                proc.kill()
+                stderr_tail = proc.stderr.read().strip()[-300:]
             except Exception:
                 pass
-            self.mode = "monitor_only"
-            self.status_note = "Não foi possível travar balão de RAM; operando com auditoria estrita de pico <= 14 GiB"
+        self.mode = "aborted"
+        reason = abort_line or (f"rc={proc.returncode} stderr={stderr_tail}" if proc.returncode is not None else f"timeout>{self.startup_timeout_s:.0f}s")
+        self.status_note = (
+            f"ABORTADO: não foi possível garantir o teto de {self.target_usable_mib} MiB de RAM com segurança "
+            f"(cgroup v2: {cg_diag}; balão: {reason}). A leva foi interrompida limpo para não matar o kernel nem medir fora do orçamento."
+        )
+        raise RuntimeError(self.status_note)
 
     def assign_pid(self, pid: int) -> None:
         if self.mode == "cgroup_v2" and self.cgroup_dir is not None:
@@ -490,22 +648,17 @@ class RamCapController:
 
     def stop(self) -> None:
         if self.balloon_proc is not None:
-            try:
-                self.balloon_proc.terminate()
-                self.balloon_proc.wait(timeout=5)
-            except Exception:
-                try:
-                    self.balloon_proc.kill()
-                except Exception:
-                    pass
+            self._cleanup_balloon_proc(self.balloon_proc)
             self.balloon_proc = None
+            self.balloon_locked_mib = 0
         if self.cgroup_dir is not None and self.cgroup_dir.exists():
             try:
                 self.cgroup_dir.rmdir()
             except OSError:
                 pass
             self.cgroup_dir = None
-        self.mode = "stopped"
+        if self.mode != "aborted":
+            self.mode = "stopped"
 
 
 class ResourceSampler:
@@ -1202,7 +1355,7 @@ def validate_flags_against_help(
 
 
 def find_smallest_available_gguf() -> Optional[Path]:
-    \"\"\"Localiza um GGUF mínimo (HERMES_SMOKE_GGUF) ou o menor .gguf já presente no Drive/scratch, sem baixar nada.\"\"\"
+    \"\"\"Localiza um GGUF mínimo priorizando staging local (evita FUSE lento), depois Drive, sem baixar nada.\"\"\"
     override = os.environ.get("HERMES_SMOKE_GGUF")
     if override:
         p = Path(override).expanduser().resolve()
@@ -1210,16 +1363,18 @@ def find_smallest_available_gguf() -> Optional[Path]:
             return p
         raise FileNotFoundError(f"HERMES_SMOKE_GGUF aponta para arquivo inexistente: {p}")
 
-    candidates_found: List[Path] = []
-    for root in (MODELS_DRIVE_DIR, LOCAL_SCRATCH_ROOT):
-        if root.exists():
-            for f in root.rglob("*.gguf"):
-                if f.is_file() and f.stat().st_size > 0 and "00002-of-" not in f.name:
-                    candidates_found.append(f)
-    if not candidates_found:
-        return None
-    candidates_found.sort(key=lambda p: p.stat().st_size)
-    return candidates_found[0]
+    # Prioriza modelos já em staging local (/content SSD) para evitar latência de leitura via Drive FUSE
+    for root in (LOCAL_MODELS_STAGE_DIR, LOCAL_SCRATCH_ROOT, MODELS_DRIVE_DIR):
+        if not root.exists():
+            continue
+        found = [
+            f for f in root.rglob("*.gguf")
+            if f.is_file() and f.stat().st_size > 0 and "00002-of-" not in f.name
+        ]
+        if found:
+            found.sort(key=lambda p: p.stat().st_size)
+            return found[0]
+    return None
 
 
 def run_binary_smoke_test(
@@ -1227,7 +1382,7 @@ def run_binary_smoke_test(
     llama_lib_dir: Optional[Path] = None,
     smoke_gguf: Optional[Path] = None,
     candidates: Optional[List[ModelCandidate]] = None,
-    startup_timeout_s: int = 90,
+    startup_timeout_s: int = SMOKE_TEST_TIMEOUT_S,
 ) -> Dict[str, Any]:
     \"\"\"Executa (a) checagem de flags em --help e (b) subida real /health para cada perfil de candidato.\"\"\"
     global SMOKE_TEST_PASSED, SMOKE_TEST_REPORT
@@ -1262,9 +1417,11 @@ def run_binary_smoke_test(
     if gguf_path is None or not gguf_path.exists():
         raise FileNotFoundError(
             "SMOKE TEST FALHOU: nenhum arquivo .gguf mínimo ou de candidato encontrado em "
-            f"{MODELS_DRIVE_DIR} (nem em HERMES_SMOKE_GGUF). Baixe ao menos um modelo para o Drive "
-            "(ou aponte HERMES_SMOKE_GGUF) antes de rodar o smoke test."
+            f"{LOCAL_MODELS_STAGE_DIR} ou {MODELS_DRIVE_DIR} (nem em HERMES_SMOKE_GGUF). "
+            "Baixe ao menos um modelo para o Drive (ou aponte HERMES_SMOKE_GGUF) antes de rodar o smoke test."
         )
+    gguf_source = "local_ssd" if str(gguf_path.resolve()).startswith(str(LOCAL_SCRATCH_ROOT.resolve())) else "drive_fuse_or_external"
+    print(f"[SMOKE TEST (b)] GGUF selecionado ({gguf_source}): {gguf_path} | timeout={startup_timeout_s}s")
 
     env = VRAM_LIMITER.build_env(extra_ld_path=llama_lib_dir)
     fit_target_mib, visible_cuda = VRAM_LIMITER.compute_fit_target_mib(env)
@@ -2595,11 +2752,11 @@ def run_wave_1(external_urls_by_model: Optional[Dict[str, str]] = None) -> None:
             "ABORTADO: o smoke test da Célula 5B ainda não foi aprovado (SMOKE_TEST_PASSED=False). "
             "Execute a Célula 5B para validar flags (--help) e subida /health antes de iniciar staging ou medições."
         )
-    VRAM_LIMITER.start()
-    RAM_CONTROLLER.start()
-    print(f"[LIMITER VRAM] {VRAM_LIMITER.status_note}")
-    print(f"[LIMITER RAM ] {RAM_CONTROLLER.status_note}")
     try:
+        VRAM_LIMITER.start()
+        print(f"[LIMITER VRAM] {VRAM_LIMITER.status_note}")
+        RAM_CONTROLLER.start()
+        print(f"[LIMITER RAM ] {RAM_CONTROLLER.status_note}")
         for cand in [c for c in MODEL_CATALOG if c.wave == 1]:
             ext_url = (external_urls_by_model or {}).get(cand.model_id)
             execute_candidate_pipeline(cand, external_base_url=ext_url, run_speed=True, run_quality=True)

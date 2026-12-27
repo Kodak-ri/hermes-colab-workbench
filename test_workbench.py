@@ -589,7 +589,80 @@ class WorkbenchNotebookTests(unittest.TestCase):
             self.assertEqual(len(report["boot_results"]), 2)  # perfil padrão (Glimmer) + perfil --cpu-moe/--lazy-mode (Qwen4)
             self.assertTrue((ns["RUN_DIR"] / "smoke_test_report.json").exists())
 
+    def test_ram_cap_controller_aborts_cleanly_on_overflow_risk(self) -> None:
+        nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+        cell3_src = "".join("".join(c["source"]) for c in nb["cells"] if c["id"] == "cell-03-hardware-limiters")
+        # Garante que libc.mlock e fallback silencioso monitor_only não existem mais no código do balão
+        self.assertNotIn("libc.mlock", cell3_src)
+        self.assertNotIn("monitor_only", cell3_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_drive = Path(td) / "drive"
+            tmp_scratch = Path(td) / "scratch"
+            ns = load_notebook_namespace(tmp_drive, tmp_scratch)
+
+            RamCapController = ns["RamCapController"]
+
+            # Cenário A: host 50,99 GB simulado onde o teto seguro do balão não cobre o excedente -> aborta limpo
+            ctrl_a = RamCapController(
+                target_usable_mib=14336,
+                kernel_safety_mib=2048,
+                step_mib=64,
+                startup_timeout_s=15.0,
+                meminfo_reader=lambda: {"MemAvailable": 51000.0},
+            )
+            ctrl_a._try_enable_cgroup_v2 = lambda: (False, "simulado_sem_cgroup_v2")
+            with self.assertRaises(RuntimeError) as ctx_a:
+                ctrl_a.start(force_balloon_max_mib=1024)
+            self.assertIn("ABORTADO", str(ctx_a.exception))
+            self.assertEqual(ctrl_a.mode, "aborted")
+            self.assertIsNone(ctrl_a.balloon_proc)
+
+            # Cenário B: subprocesso-balão real inicia e checa /proc/meminfo; piso de segurança acima da RAM real
+            # dispara BALLOON_ABORT margem_insuficiente no 1º passo, libera memória e aborta a leva sem matar o processo pai
+            ctrl_b = RamCapController(
+                target_usable_mib=200000,   # piso > RAM real do container -> garante disparo imediato do guard no filho
+                kernel_safety_mib=2048,
+                step_mib=32,
+                startup_timeout_s=15.0,
+                meminfo_reader=lambda: {"MemAvailable": 204000.0},
+            )
+            ctrl_b._try_enable_cgroup_v2 = lambda: (False, "simulado_sem_cgroup_v2")
+            with self.assertRaises(RuntimeError) as ctx_b:
+                ctrl_b.start()
+            self.assertIn("BALLOON_ABORT", str(ctx_b.exception))
+            self.assertIn("margem_insuficiente", str(ctx_b.exception))
+            self.assertEqual(ctrl_b.mode, "aborted")
+            self.assertIsNone(ctrl_b.balloon_proc)
+
+            # Confirma também que KERNEL_SAFETY_MIB padrão foi elevado para >= 2048 MiB
+            self.assertGreaterEqual(ns["KERNEL_SAFETY_MIB"], 2048)
+
+    def test_smoke_test_default_timeout_600_and_local_staging_priority(self) -> None:
+        import inspect
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_drive = Path(td) / "drive"
+            tmp_scratch = Path(td) / "scratch"
+            ns = load_notebook_namespace(tmp_drive, tmp_scratch)
+
+            self.assertEqual(ns["SMOKE_TEST_TIMEOUT_S"], 600)
+            sig = inspect.signature(ns["run_binary_smoke_test"])
+            self.assertEqual(sig.parameters["startup_timeout_s"].default, 600)
+
+            # Mesmo com um .gguf menor no Drive, deve priorizar o .gguf já em staging local (/content SSD)
+            drive_gguf = ns["MODELS_DRIVE_DIR"] / "tiny_drive.gguf"
+            drive_gguf.write_bytes(b"A" * 16)
+            local_stage_dir = ns["LOCAL_MODELS_STAGE_DIR"] / "glimmer-1.5-ora-3.1bpw"
+            local_stage_dir.mkdir(parents=True, exist_ok=True)
+            local_gguf = local_stage_dir / "staged_local.gguf"
+            local_gguf.write_bytes(b"B" * 1024)
+
+            chosen = ns["find_smallest_available_gguf"]()
+            self.assertEqual(chosen, local_gguf)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 

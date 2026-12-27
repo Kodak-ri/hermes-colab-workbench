@@ -11,7 +11,7 @@ Bancada reproduzível no **Google Colab Pro (T4 High-RAM)** simulando o orçamen
 
 ## Abrir no Google Colab
 
-Como o repositório é **privado**, abra o Colab em `https://colab.research.google.com/github/Kodak-ri/hermes-colab-workbench/blob/main/bancada_hermes_colab.ipynb` (marque **"Incluir repositórios privados"** ao autenticar o GitHub no Colab) ou faça download do `.ipynb` direto daqui.
+Abra direto no Colab em: https://colab.research.google.com/github/Kodak-ri/hermes-colab-workbench/blob/main/bancada_hermes_colab.ipynb
 
 ## Travas de Segurança e Economia de Cota
 

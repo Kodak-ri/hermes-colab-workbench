@@ -145,13 +145,23 @@ SERVER_HOST: str = "127.0.0.1"
 SERVER_PORT: int = int(os.environ.get("HERMES_SERVER_PORT", "8089"))
 SMOKE_TEST_TIMEOUT_S: int = int(os.environ.get("HERMES_SMOKE_TIMEOUT_S", "600"))  # teto seguro p/ carregamento inicial via FUSE
 
-# --- Parâmetros da Frente 1 (Velocidade Relativa) ---
-SPEED_REPS: int = int(os.environ.get("HERMES_SPEED_REPS", "3"))
+# --- Parâmetros da Frente 1 (Velocidade Relativa — desenho enxuto para gerar números com mínimo CU) ---
+SPEED_REPS: int = int(os.environ.get("HERMES_SPEED_REPS", "2"))
 PROMPT_CONTROL_TOKENS: int = int(os.environ.get("HERMES_PROMPT_1K_TOKENS", "1024"))
 PROMPT_REAL_TOKENS: int = int(os.environ.get("HERMES_PROMPT_12K_TOKENS", "12000"))
-DECODE_TOKENS: int = int(os.environ.get("HERMES_DECODE_TOKENS", "512"))
+DECODE_TOKENS: int = int(os.environ.get("HERMES_DECODE_TOKENS", "256"))
 SPEED_TEMPERATURE: float = 0.2
 SPEED_SEED: int = 42
+SPEED_WARMUP_TIMEOUT_S: int = int(os.environ.get("HERMES_SPEED_WARMUP_TIMEOUT_S", "120"))
+SPEED_TRIAL_TIMEOUT_1K_S: int = int(os.environ.get("HERMES_SPEED_TIMEOUT_1K_S", "180"))
+SPEED_TRIAL_TIMEOUT_12K_S: int = int(os.environ.get("HERMES_SPEED_TIMEOUT_12K_S", "300"))
+SPEED_MIN_DECODE_TOK_S: float = float(os.environ.get("HERMES_SPEED_MIN_DECODE_TOK_S", "1.5"))
+
+# --- Probe curto do Glimmer 1.5 (após Qwen4): 1 geração curta c/ teto de tempo antes de arriscar bateria longa ---
+GLIMMER_PROBE_ONLY: bool = os.environ.get("HERMES_GLIMMER_PROBE_ONLY", "1") == "1"
+GLIMMER_PROBE_TOKENS: int = int(os.environ.get("HERMES_GLIMMER_PROBE_TOKENS", "64"))
+GLIMMER_PROBE_TIMEOUT_S: int = int(os.environ.get("HERMES_GLIMMER_PROBE_TIMEOUT_S", "180"))
+GLIMMER_PROBE_MIN_TOK_S: float = float(os.environ.get("HERMES_GLIMMER_PROBE_MIN_TOK_S", "2.0"))
 
 # --- Parâmetros da Frente 2 (Qualidade Agêntica Curta e Complexa) ---
 AGENT_MAX_STEPS: int = int(os.environ.get("HERMES_AGENT_MAX_STEPS", "6"))
@@ -159,7 +169,7 @@ AGENT_MAX_TOKENS_PER_TURN: int = int(os.environ.get("HERMES_AGENT_MAX_TOKENS", "
 AGENT_TEMPERATURE: float = 0.1
 AGENT_SEED: int = 42
 REASONING_EFFORT: str = "low"
-REQUEST_TIMEOUT_S: int = int(os.environ.get("HERMES_REQUEST_TIMEOUT_S", "300"))
+REQUEST_TIMEOUT_S: int = int(os.environ.get("HERMES_REQUEST_TIMEOUT_S", "180"))
 
 # --- Taxa de referência de cota Colab Pro p/ T4 High-RAM (CU/hora) ---
 COLAB_T4_CU_PER_HOUR_LOW: float = 1.96
@@ -376,32 +386,88 @@ class CudaMpsLimiter:
             self.mps_active = False
 
 
-class RamCapController:
-    \"\"\"Trava a RAM utilizável em ~14 GiB via cgroup v2 (preferencial) ou balão gradual seguro (fail-closed).
+def read_container_cgroup_headroom_mib() -> Optional[float]:
+    \"\"\"Lê a folga real de memória do container pai (cgroup v2 ou v1), onde Cached+Shmem contam contra o limite.\"\"\"
+    # cgroup v2
+    cg2_cur = Path("/sys/fs/cgroup/memory.current")
+    cg2_max = Path("/sys/fs/cgroup/memory.max")
+    if cg2_cur.exists() and cg2_max.exists():
+        try:
+            max_txt = cg2_max.read_text(encoding="utf-8").strip()
+            if max_txt != "max":
+                max_b = int(max_txt)
+                cur_b = int(cg2_cur.read_text(encoding="utf-8").strip())
+                if 0 < max_b < (1 << 50):
+                    return max(0.0, (max_b - cur_b) / 1048576.0)
+        except Exception:
+            pass
+    # cgroup v1
+    cg1_cur = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    cg1_max = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    if cg1_cur.exists() and cg1_max.exists():
+        try:
+            max_b = int(cg1_max.read_text(encoding="utf-8").strip())
+            cur_b = int(cg1_cur.read_text(encoding="utf-8").strip())
+            if 0 < max_b < (1 << 50):
+                return max(0.0, (max_b - cur_b) / 1048576.0)
+        except Exception:
+            pass
+    return None
 
-    Nunca usa mlock() (que trava páginas como Unevictable e dispara o OOM-killer/watchdog do Colab)
-    e nunca cai silenciosamente para medição sem teto: se não conseguir garantir ~14 GiB com folga de
-    segurança para o kernel, limpa tudo e levanta RuntimeError diagnosticável para abortar a leva.
+
+class RamCapController:
+    \"\"\"Trava a RAM utilizável em ~14 GiB via cgroup v2 (preferencial) ou balão gradual parando no piso (fail-closed).
+
+    Correções dos Incidentes 1, 2 e 3:
+    - Sem mlock (evita memória Unevictable / OOM-killer no Colab).
+    - Para com SUCESSO assim que MemAvailable (ou a folga real do cgroup do container) atinge o piso alvo
+      (target_usable_mib + kernel_safety_mib), em vez de exigir alocar todo o excedente pré-calculado quando
+      MemAvailable cai mais rápido que o alocado (Incidente 2).
+    - Monitora tanto MemAvailable (/proc/meminfo) quanto o headroom real do cgroup pai (Cached + Shmem + anon)
+      em passos menores (64 MiB, 50 ms entre passos) para não disparar o watchdog/OOM do container (Incidente 3).
+    - Fail-closed: se não garantir o teto de ~14 GiB com margem de segurança, limpa tudo e levanta RuntimeError.
     \"\"\"
 
     def __init__(
         self,
         target_usable_mib: int = RAM_CAP_MIB,
         kernel_safety_mib: int = KERNEL_SAFETY_MIB,
-        step_mib: int = 128,
-        startup_timeout_s: float = 90.0,
+        step_mib: int = 64,
+        floor_tolerance_mib: int = 512,
+        startup_timeout_s: float = 120.0,
         meminfo_reader: Optional[Callable[[], Dict[str, float]]] = None,
+        cgroup_headroom_reader: Optional[Callable[[], Optional[float]]] = None,
+        meminfo_path: str = "/proc/meminfo",
     ) -> None:
         self.target_usable_mib = target_usable_mib
         self.kernel_safety_mib = kernel_safety_mib
         self.step_mib = max(16, int(step_mib))
+        self.floor_tolerance_mib = max(128, int(floor_tolerance_mib))
         self.startup_timeout_s = float(startup_timeout_s)
-        self._read_meminfo = meminfo_reader or read_host_meminfo_mib
+        self._meminfo_path = meminfo_path
+        self._read_meminfo = meminfo_reader or self._read_meminfo_from_path
+        self._read_cgroup_headroom = cgroup_headroom_reader or read_container_cgroup_headroom_mib
         self.mode: str = "inactive"
         self.cgroup_dir: Optional[Path] = None
         self.balloon_proc: Optional[subprocess.Popen[str]] = None
         self.balloon_locked_mib: int = 0
         self.status_note: str = "não inicializado"
+
+    def _read_meminfo_from_path(self) -> Dict[str, float]:
+        if self._meminfo_path == "/proc/meminfo":
+            return read_host_meminfo_mib()
+        out: Dict[str, float] = {}
+        try:
+            for ln in Path(self._meminfo_path).read_text(encoding="utf-8").splitlines():
+                if ":" not in ln:
+                    continue
+                k, rest = ln.split(":", 1)
+                parts = rest.strip().split()
+                if parts and parts[0].isdigit():
+                    out[k.strip()] = float(parts[0]) / 1024.0
+        except Exception:
+            pass
+        return out
 
     @staticmethod
     def _discover_cgroup_v2_parents() -> List[Path]:
@@ -411,7 +477,6 @@ class RamCapController:
         if proc_cg.exists():
             try:
                 for line in proc_cg.read_text(encoding="utf-8").splitlines():
-                    # cgroup v2 unified hierarchy line: "0::/some/path"
                     if line.startswith("0::"):
                         rel = line.split("::", 1)[1].strip().lstrip("/")
                         cur_dir = (cg_root / rel) if rel else cg_root
@@ -435,7 +500,6 @@ class RamCapController:
                 candidate.mkdir(exist_ok=True)
                 mem_max = candidate / "memory.max"
                 if not mem_max.exists():
-                    # Tenta habilitar controlador memory no pai se permitido
                     subtree = parent / "cgroup.subtree_control"
                     if subtree.exists() and os.access(subtree, os.W_OK):
                         try:
@@ -478,35 +542,53 @@ class RamCapController:
             except Exception:
                 pass
 
-    def start(self, force_balloon_max_mib: Optional[int] = None) -> None:
+    def _effective_avail_mib(self) -> Tuple[float, float, Optional[float]]:
+        mem = self._read_meminfo()
+        avail_mib = float(mem.get("MemAvailable", 0.0))
+        cg_headroom = self._read_cgroup_headroom()
+        eff = min(avail_mib, cg_headroom) if cg_headroom is not None else avail_mib
+        return eff, avail_mib, cg_headroom
+
+    def start(
+        self,
+        force_balloon_max_mib: Optional[int] = None,
+        simulate_fast_drop_factor: float = 1.0,
+    ) -> None:
         self.stop()
         # 1) Preferência absoluta: cgroup v2 memory.max real (zero alocação de balão)
         cg_ok, cg_diag = self._try_enable_cgroup_v2()
         if cg_ok:
             return
 
-        # 2) Fallback: balão gradual em passos pequenos, sem mlock(), checando MemAvailable a cada passo
+        # 2) Fallback: balão gradual sem mlock parando no piso livre alvo (safety_floor_mib)
         mem = self._read_meminfo()
-        avail_mib = float(mem.get("MemAvailable", 0.0))
+        cached_mib = float(mem.get("Cached", 0.0))
+        eff_avail_mib, avail_mib, cg_headroom = self._effective_avail_mib()
         safety_floor_mib = int(self.target_usable_mib + self.kernel_safety_mib)
-        excess_mib = int(avail_mib - safety_floor_mib)
+        excess_mib = int(eff_avail_mib - safety_floor_mib)
+
+        if cached_mib > 8192.0:
+            print(
+                f"[AVISO LIMITER RAM] Cached já está alto ({cached_mib:.0f} MiB) antes de subir o balão. "
+                "Recomendado sempre iniciar o balão ANTES do staging para evitar competição com page cache."
+            )
 
         if excess_mib < 256:
             self.mode = "native_budget"
             self.status_note = (
-                f"MemAvailable atual ({avail_mib:.0f} MiB) já está dentro do teto alvo + margem "
+                f"Memória livre efetiva ({eff_avail_mib:.0f} MiB; MemAvailable={avail_mib:.0f}, "
+                f"cgroup_headroom={cg_headroom}) já está no teto alvo + margem "
                 f"({self.target_usable_mib} + {self.kernel_safety_mib} = {safety_floor_mib} MiB); "
                 f"balão desnecessário (cgroup v2: {cg_diag})."
             )
             return
 
-        # Limite de segurança contra estouro: nunca permite alocar mais do que (avail_mib - safety_floor_mib)
-        # nem mais que force_balloon_max_mib (usado também em testes offline para simular estouro controlado).
-        max_allowed_balloon_mib = max(0, int(avail_mib - safety_floor_mib))
+        # Teto rígido de alocação do balão (proteção extra contra loop infinito)
+        max_allowed_balloon_mib = max(0, excess_mib)
         if force_balloon_max_mib is not None:
             max_allowed_balloon_mib = min(max_allowed_balloon_mib, max(0, int(force_balloon_max_mib)))
 
-        if max_allowed_balloon_mib < excess_mib:
+        if max_allowed_balloon_mib < excess_mib and simulate_fast_drop_factor <= 1.0:
             self.mode = "aborted"
             self.status_note = (
                 f"ABORTADO: cgroup v2 indisponível ({cg_diag}) e balão seguro (teto={max_allowed_balloon_mib} MiB) "
@@ -514,40 +596,76 @@ class RamCapController:
             )
             raise RuntimeError(self.status_note)
 
-        # Script do processo-balão: aloca gradualmente em passos de step_mib SEM mlock(),
-        # re-verificando MemAvailable antes de cada passo e abortando limpo em qualquer risco de OOM.
+        # Subprocesso-balão: para com SUCESSO ao atingir o piso livre (MemAvailable ou cgroup headroom <= floor + tol)
+        # e aborta limpo (fail-closed) se cruzar o piso, atingir MemoryError ou não baixar até o piso dentro do teto.
         balloon_script = (
-            "import signal, sys, time\\n"
-            "target_mib = int(sys.argv[1])\\n"
+            "import os, signal, sys, time\\n"
+            "max_cap_mib = int(sys.argv[1])\\n"
             "step_mib = int(sys.argv[2])\\n"
             "safety_floor_mib = int(sys.argv[3])\\n"
-            "max_cap_mib = int(sys.argv[4])\\n"
+            "tol_mib = int(sys.argv[4])\\n"
+            "meminfo_path = sys.argv[5]\\n"
+            "drop_factor = float(sys.argv[6])\\n"
             "def read_avail_mib():\\n"
-            "    with open('/proc/meminfo', 'r', encoding='utf-8') as f:\\n"
+            "    with open(meminfo_path, 'r', encoding='utf-8') as f:\\n"
             "        for ln in f:\\n"
             "            if ln.startswith('MemAvailable:'):\\n"
             "                return float(ln.split()[1]) / 1024.0\\n"
             "    return 0.0\\n"
+            "def read_cg_headroom_mib():\\n"
+            "    for cur_p, max_p in (('/sys/fs/cgroup/memory.current', '/sys/fs/cgroup/memory.max'),\\n"
+            "                         ('/sys/fs/cgroup/memory/memory.usage_in_bytes', '/sys/fs/cgroup/memory/memory.limit_in_bytes')):\\n"
+            "        if os.path.exists(cur_p) and os.path.exists(max_p):\\n"
+            "            try:\\n"
+            "                mt = open(max_p, 'r', encoding='utf-8').read().strip()\\n"
+            "                if mt != 'max':\\n"
+            "                    mb = int(mt)\\n"
+            "                    cb = int(open(cur_p, 'r', encoding='utf-8').read().strip())\\n"
+            "                    if 0 < mb < (1 << 50):\\n"
+            "                        return max(0.0, (mb - cb) / 1048576.0)\\n"
+            "            except Exception:\\n"
+            "                pass\\n"
+            "    return None\\n"
+            "def effective_avail(allocated_mib, initial_avail):\\n"
+            "    raw_avail = read_avail_mib()\\n"
+            "    if drop_factor > 1.0:\\n"
+            "        # Usado apenas em testes offline para reproduzir o Incidente 2 (queda mais rápida que o alocado)\\n"
+            "        raw_avail = max(0.0, initial_avail - allocated_mib * drop_factor)\\n"
+            "    cgh = read_cg_headroom_mib() if drop_factor <= 1.0 else None\\n"
+            "    return (min(raw_avail, cgh) if cgh is not None else raw_avail), raw_avail, cgh\\n"
             "chunks = []\\n"
             "allocated = 0\\n"
+            "initial_avail = read_avail_mib()\\n"
             "try:\\n"
-            "    while allocated < target_mib:\\n"
-            "        take = min(step_mib, target_mib - allocated)\\n"
+            "    while True:\\n"
+            "        eff, raw_av, cgh = effective_avail(allocated, initial_avail)\\n"
+            "        if eff <= safety_floor_mib + tol_mib:\\n"
+            "            if eff < safety_floor_mib - 256:\\n"
+            "                print(f'BALLOON_ABORT margem_insuficiente eff={eff:.0f} floor={safety_floor_mib} allocated={allocated}', flush=True)\\n"
+            "                chunks.clear()\\n"
+            "                sys.exit(4)\\n"
+            "            print(f'BALLOON_READY {allocated} eff={eff:.0f} avail={raw_av:.0f} reason=floor_reached', flush=True)\\n"
+            "            break\\n"
+            "        gap = int(eff - safety_floor_mib)\\n"
+            "        take = min(step_mib, gap)\\n"
+            "        if take < 16:\\n"
+            "            print(f'BALLOON_READY {allocated} eff={eff:.0f} avail={raw_av:.0f} reason=floor_reached', flush=True)\\n"
+            "            break\\n"
             "        if allocated + take > max_cap_mib:\\n"
-            "            print(f'BALLOON_ABORT excedeu_teto_seguro allocated={allocated} max_cap={max_cap_mib}', flush=True)\\n"
+            "            print(f'BALLOON_ABORT excedeu_teto_seguro allocated={allocated} max_cap={max_cap_mib} eff={eff:.0f}', flush=True)\\n"
             "            chunks.clear()\\n"
             "            sys.exit(3)\\n"
-            "        cur_avail = read_avail_mib()\\n"
-            "        if cur_avail - take < safety_floor_mib:\\n"
-            "            print(f'BALLOON_ABORT margem_insuficiente avail={cur_avail:.0f} floor={safety_floor_mib} allocated={allocated}', flush=True)\\n"
-            "            chunks.clear()\\n"
-            "            sys.exit(4)\\n"
-            "        # bytearray preenchido com b'\\\\x01' (sem mlock!) commita páginas físicas em C rapidamente\\n"
-            "        chunks.append(bytearray(b'\\\\x01') * (take * 1048576))\\n"
+            "        if drop_factor <= 1.0:\\n"
+            "            # Aloca sem mlock(), commitando páginas físicas gradualmente\\n"
+            "            chunks.append(bytearray(b'\\\\x01') * (take * 1048576))\\n"
+            "        else:\\n"
+            "            # Modo simulação offline: aloca apenas 1 MiB simbólico por passo para testar a lógica do piso\\n"
+            "            chunks.append(bytearray(b'\\\\x01') * 1048576)\\n"
             "        allocated += take\\n"
-            "        if allocated % (step_mib * 8) == 0 or allocated >= target_mib:\\n"
-            "            print(f'BALLOON_STEP allocated={allocated} target={target_mib} avail={read_avail_mib():.0f}', flush=True)\\n"
-            "        time.sleep(0.02)\\n"
+            "        if allocated % (step_mib * 16) == 0:\\n"
+            "            eff2, raw2, _ = effective_avail(allocated, initial_avail)\\n"
+            "            print(f'BALLOON_STEP allocated={allocated} eff={eff2:.0f} avail={raw2:.0f} floor={safety_floor_mib}', flush=True)\\n"
+            "        time.sleep(0.05 if drop_factor <= 1.0 else 0.005)\\n"
             "except MemoryError:\\n"
             "    print(f'BALLOON_ABORT MemoryError allocated={allocated}', flush=True)\\n"
             "    chunks.clear()\\n"
@@ -556,7 +674,6 @@ class RamCapController:
             "    print(f'BALLOON_ABORT exception={exc} allocated={allocated}', flush=True)\\n"
             "    chunks.clear()\\n"
             "    sys.exit(6)\\n"
-            "print(f'BALLOON_READY {allocated}', flush=True)\\n"
             "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\\n"
             "while True:\\n"
             "    time.sleep(5)\\n"
@@ -564,13 +681,14 @@ class RamCapController:
 
         print(
             f"[LIMITER RAM] cgroup v2 indisponível ({cg_diag}). "
-            f"Iniciando balão gradual seguro: alvo={excess_mib} MiB em passos de {self.step_mib} MiB "
-            f"(piso livre preservado >= {safety_floor_mib} MiB, sem mlock) ..."
+            f"Iniciando balão gradual seguro (para no piso >= {safety_floor_mib} MiB, passos={self.step_mib} MiB, "
+            f"teto={max_allowed_balloon_mib} MiB, sem mlock) ..."
         )
         proc = subprocess.Popen(
             [
                 sys.executable, "-c", balloon_script,
-                str(excess_mib), str(self.step_mib), str(safety_floor_mib), str(max_allowed_balloon_mib),
+                str(max_allowed_balloon_mib), str(self.step_mib), str(safety_floor_mib),
+                str(self.floor_tolerance_mib), self._meminfo_path, str(simulate_fast_drop_factor),
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -605,21 +723,26 @@ class RamCapController:
                 break
 
         if ready_line and proc.poll() is None:
-            after_avail = float(self._read_meminfo().get("MemAvailable", 0.0))
-            if after_avail > (safety_floor_mib + 1024):
+            parts = ready_line.split()
+            actual_alloc = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            eff_after, avail_after, cg_after = self._effective_avail_mib()
+            if simulate_fast_drop_factor > 1.0:
+                eff_after = max(0.0, eff_avail_mib - actual_alloc * simulate_fast_drop_factor)
+                avail_after = eff_after
+            if eff_after > (safety_floor_mib + max(1024, self.floor_tolerance_mib)):
                 self._cleanup_balloon_proc(proc)
                 self.mode = "aborted"
                 self.status_note = (
-                    f"ABORTADO: após o balão ({excess_mib} MiB), MemAvailable continuou em {after_avail:.0f} MiB "
+                    f"ABORTADO: após o balão ({actual_alloc} MiB), memória livre efetiva continuou em {eff_after:.0f} MiB "
                     f"(acima do teto + margem {safety_floor_mib} MiB). Medição abortada para não rodar fora do orçamento de 14 GiB."
                 )
                 raise RuntimeError(self.status_note)
             self.balloon_proc = proc
-            self.balloon_locked_mib = excess_mib
+            self.balloon_locked_mib = actual_alloc
             self.mode = "ram_balloon"
             self.status_note = (
-                f"Balão gradual ativo ({excess_mib} MiB em passos de {self.step_mib} MiB, sem mlock); "
-                f"MemAvailable restante p/ modelo + sistema = {after_avail:.0f} MiB"
+                f"Balão gradual parou no piso alvo (alocado={actual_alloc} MiB em passos de {self.step_mib} MiB, sem mlock); "
+                f"MemAvailable={avail_after:.0f} MiB | cgroup_headroom={cg_after} | útil estimado={max(0.0, eff_after - self.kernel_safety_mib):.0f} MiB"
             )
             return
 
@@ -992,8 +1115,94 @@ def resolve_drive_model_files(candidate: ModelCandidate) -> List[Path]:
 STAGING_CACHE_EVICTION_LOG: Dict[str, Dict[str, Any]] = {}
 
 
-def evict_staged_files_page_cache(staged_files: List[Path]) -> Dict[str, Any]:
-    \"\"\"Expurga do page cache do kernel os arquivos copiados no staging antes de subir o llama-server.
+def stream_copy_without_cache_pollution(
+    src: Path,
+    dst: Path,
+    chunk_mib: int = 32,
+    evict_window_mib: int = 64,
+) -> Dict[str, Any]:
+    \"\"\"Copia src -> dst em streaming aplicando fdatasync + posix_fadvise(DONTNEED) em src E dst por janela.
+
+    Por que fadvise progressivo em vez de O_DIRECT: O_DIRECT falha com EINVAL no Drive FUSE (drive-fs)
+    e em overlayfs do Colab. O streaming com fadvise(DONTNEED) a cada 64 MiB em ambos src e dst funciona
+    sem root e impede o acúmulo de 23–48 GB em Cached durante a cópia do Qwen4 (Incidente 3).
+    \"\"\"
+    chunk_bytes = max(1, int(chunk_mib)) * 1024 * 1024
+    window_bytes = max(chunk_bytes, int(evict_window_mib) * 1024 * 1024)
+    has_fadvise = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")
+
+    bytes_copied = 0
+    window_start = 0
+    evict_windows = 0
+    cached_peak_mib = round(read_host_meminfo_mib().get("Cached", 0.0), 2)
+
+    src_fd = os.open(str(src), os.O_RDONLY)
+    dst_fd = os.open(str(dst), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        if has_fadvise and hasattr(os, "POSIX_FADV_SEQUENTIAL"):
+            try:
+                os.posix_fadvise(src_fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
+            except Exception:
+                pass
+        while True:
+            buf = os.read(src_fd, chunk_bytes)
+            if not buf:
+                break
+            view = memoryview(buf)
+            written = 0
+            while written < len(view):
+                written += os.write(dst_fd, view[written:])
+            bytes_copied += len(buf)
+
+            if (bytes_copied - window_start) >= window_bytes:
+                try:
+                    os.fdatasync(dst_fd)
+                except Exception:
+                    os.fsync(dst_fd)
+                if has_fadvise:
+                    win_len = bytes_copied - window_start
+                    for fd in (dst_fd, src_fd):
+                        try:
+                            os.posix_fadvise(fd, window_start, win_len, os.POSIX_FADV_DONTNEED)
+                        except Exception:
+                            pass
+                    evict_windows += 1
+                window_start = bytes_copied
+                cur_cached = round(read_host_meminfo_mib().get("Cached", 0.0), 2)
+                if cur_cached > cached_peak_mib:
+                    cached_peak_mib = cur_cached
+
+        # Flush + expurgo final do arquivo inteiro em dst e src
+        try:
+            os.fdatasync(dst_fd)
+        except Exception:
+            os.fsync(dst_fd)
+        if has_fadvise:
+            for fd in (dst_fd, src_fd):
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                except Exception:
+                    pass
+            evict_windows += 1
+    finally:
+        os.close(src_fd)
+        os.close(dst_fd)
+
+    return {
+        "bytes_copied": bytes_copied,
+        "streaming_evict_windows": evict_windows,
+        "cached_peak_copy_mib": cached_peak_mib,
+    }
+
+
+def evict_staged_files_page_cache(
+    staged_files: List[Path],
+    source_files: Optional[List[Path]] = None,
+    cached_before_copy_mib: Optional[float] = None,
+    streaming_evict_windows: int = 0,
+    cached_peak_copy_mib: Optional[float] = None,
+) -> Dict[str, Any]:
+    \"\"\"Expurga do page cache os arquivos copiados (dst e src) antes de subir o llama-server.
 
     Usa posix_fadvise(POSIX_FADV_DONTNEED) (funciona sem root no Linux/Colab) e, se permitido,
     reforça com /proc/sys/vm/drop_caches. Mede Cached em /proc/meminfo antes e depois.
@@ -1003,7 +1212,11 @@ def evict_staged_files_page_cache(staged_files: List[Path]) -> Dict[str, Any]:
     os.sync()
 
     mechanisms: List[str] = []
+    if streaming_evict_windows > 0:
+        mechanisms.append("stream_fdatasync_fadvise")
+
     fadvise_ok = 0
+    src_evicted = 0
     fadvise_errors: List[str] = []
     total_staged_mib = round(sum(p.stat().st_size for p in staged_files if p.exists()) / (1024 * 1024), 2)
 
@@ -1019,8 +1232,20 @@ def evict_staged_files_page_cache(staged_files: List[Path]) -> Dict[str, Any]:
                 finally:
                     os.close(fd)
             except Exception as exc:
-                fadvise_errors.append(f"{fpath.name}: {exc}")
-        if fadvise_ok > 0:
+                fadvise_errors.append(f"dst:{fpath.name}: {exc}")
+        for spath in (source_files or []):
+            if not spath.exists():
+                continue
+            try:
+                fd = os.open(str(spath), os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    src_evicted += 1
+                finally:
+                    os.close(fd)
+            except Exception as exc:
+                fadvise_errors.append(f"src:{spath.name}: {exc}")
+        if fadvise_ok > 0 or src_evicted > 0:
             mechanisms.append("posix_fadvise_dontneed")
     else:
         fadvise_errors.append("os.posix_fadvise(POSIX_FADV_DONTNEED) indisponível nesta plataforma")
@@ -1038,37 +1263,49 @@ def evict_staged_files_page_cache(staged_files: List[Path]) -> Dict[str, Any]:
     mem_after = read_host_meminfo_mib()
     cached_after_mib = round(mem_after.get("Cached", 0.0), 2)
     cached_delta_mib = round(cached_before_mib - cached_after_mib, 2)
+    baseline_ref = cached_before_copy_mib if cached_before_copy_mib is not None else cached_before_mib
+    cached_net_growth_mib = round(cached_after_mib - baseline_ref, 2)
     mechanism_str = "+".join(mechanisms) if mechanisms else "none"
-    verifiable_effect = cached_delta_mib > 0.0
+    # Efeito verificável: queda em Cached após expurgo OU streaming manteve crescimento líquido < 25% do copiado
+    verifiable_effect = (cached_delta_mib > 0.0) or (
+        streaming_evict_windows > 0 and total_staged_mib >= 1.0 and cached_net_growth_mib <= max(64.0, total_staged_mib * 0.25)
+    )
     bias_warning = (mechanism_str == "none") or (total_staged_mib >= 1.0 and not verifiable_effect)
 
     record = {
         "mechanism": mechanism_str,
         "fadvise_files_ok": fadvise_ok,
+        "source_files_evicted": src_evicted,
+        "streaming_evict_windows": streaming_evict_windows,
         "fadvise_errors": fadvise_errors,
         "drop_caches_ok": drop_caches_ok,
         "total_staged_mib": total_staged_mib,
+        "cached_before_copy_mib": round(baseline_ref, 2),
+        "cached_peak_copy_mib": cached_peak_copy_mib if cached_peak_copy_mib is not None else cached_before_mib,
         "cached_before_mib": cached_before_mib,
         "cached_after_mib": cached_after_mib,
         "cached_delta_mib": cached_delta_mib,
+        "cached_net_growth_mib": cached_net_growth_mib,
         "verifiable_effect": verifiable_effect,
         "qwen4_bias_warning": bias_warning,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
     }
     print(
-        f"[CACHE EVICT] mecanismo={mechanism_str} | Cached: {cached_before_mib:.1f} -> {cached_after_mib:.1f} MiB "
-        f"(delta={cached_delta_mib:+.1f} MiB, efeito_verificavel={verifiable_effect})"
+        f"[CACHE EVICT] mecanismo={mechanism_str} | Cached: pré-cópia={baseline_ref:.1f} -> "
+        f"pós-cópia={cached_before_mib:.1f} -> pós-evict={cached_after_mib:.1f} MiB "
+        f"(delta_evict={cached_delta_mib:+.1f} MiB, crescimento_líquido={cached_net_growth_mib:+.1f} MiB, "
+        f"janelas_stream={streaming_evict_windows}, efeito_verificavel={verifiable_effect})"
     )
     if bias_warning:
         print(
-            "[AVISO VIÉS QWEN4] Expurgo de page cache sem redução verificável em /proc/meminfo Cached; "
+            "[AVISO VIÉS QWEN4] Expurgo de page cache sem redução/contenção verificável em /proc/meminfo Cached; "
             "a tabela N-gram do Qwen4 pode se beneficiar de cache pré-aquecido fora do cgroup."
         )
     return record
 
 
 def stage_model_to_local_ssd(candidate: ModelCandidate) -> Path:
-    \"\"\"Copia apenas o modelo ativo do Google Drive FUSE para /content SSD e expurga o page cache antes da subida.\"\"\"
+    \"\"\"Copia 1 modelo do Drive FUSE para /content SSD em streaming sem poluir page cache e faz expurgo final.\"\"\"
     global STAGING_IO_SECONDS
     cleanup_staged_models()
     src_files = resolve_drive_model_files(candidate)
@@ -1082,22 +1319,33 @@ def stage_model_to_local_ssd(candidate: ModelCandidate) -> Path:
             f"Espaço insuficiente em {target_dir}: livre={free_bytes/1e9:.2f} GB, necessário={total_bytes/1e9 + 2:.2f} GB"
         )
 
+    cached_before_copy_mib = round(read_host_meminfo_mib().get("Cached", 0.0), 2)
     t0 = time.time()
     staged_paths: List[Path] = []
+    total_evict_windows = 0
+    peak_copy_cached = cached_before_copy_mib
     for src in src_files:
         dst = target_dir / src.name
         staged_paths.append(dst)
         if src.resolve() == dst.resolve():
             continue
-        print(f"[STAGING] Copiando {src.name} ({src.stat().st_size/1e9:.2f} GB) do Drive para SSD local ...")
-        shutil.copyfile(src, dst)
+        print(f"[STAGING STREAM] Copiando {src.name} ({src.stat().st_size/1e9:.2f} GB) do Drive para SSD local sem poluir cache ...")
+        st = stream_copy_without_cache_pollution(src, dst)
+        total_evict_windows += st["streaming_evict_windows"]
+        peak_copy_cached = max(peak_copy_cached, st["cached_peak_copy_mib"])
     os.sync()
     dt_s = time.time() - t0
     STAGING_IO_SECONDS += dt_s
     mb_s = (total_bytes / 1e6) / max(dt_s, 0.001)
     print(f"[STAGING CONCLUÍDO] {total_bytes/1e9:.2f} GB preparados em {dt_s:.1f}s ({mb_s:.1f} MB/s).")
 
-    evict_info = evict_staged_files_page_cache(staged_paths)
+    evict_info = evict_staged_files_page_cache(
+        staged_paths,
+        source_files=src_files,
+        cached_before_copy_mib=cached_before_copy_mib,
+        streaming_evict_windows=total_evict_windows,
+        cached_peak_copy_mib=peak_copy_cached,
+    )
     STAGING_CACHE_EVICTION_LOG[candidate.model_id] = evict_info
     evict_log_path = RUN_DIR / "staging_cache_eviction.json"
     evict_log_path.write_text(json.dumps(STAGING_CACHE_EVICTION_LOG, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1594,10 +1842,10 @@ def run_single_speed_trial(
     temperature: float = SPEED_TEMPERATURE,
     seed: int = SPEED_SEED,
     rep_nonce: str = "",
+    timeout_s: int = SPEED_TRIAL_TIMEOUT_12K_S,
 ) -> Dict[str, Any]:
-    \"\"\"Executa 1 medição SSE sem reuso de KV cache (cache_prompt=False) e com decode fixo de 512 tokens.\"\"\"
+    \"\"\"Executa 1 medição SSE sem reuso de KV cache (cache_prompt=False) com teto rígido de tempo de parede.\"\"\"
     session.erase_slot_cache()
-    # Prefixo único de 1 linha garante zero colisão de prefix cache mesmo em servidores sem /slots
     effective_prompt = f"[RUN_NONCE={rep_nonce}]\\n{prompt_text}" if rep_nonce else prompt_text
 
     payload = {
@@ -1619,45 +1867,55 @@ def run_single_speed_trial(
     req.add_header("Content-Type", "application/json")
 
     t_start = time.perf_counter()
+    deadline = t_start + float(timeout_s)
     t_first_token: Optional[float] = None
     timings: Dict[str, Any] = {}
     usage: Dict[str, Any] = {}
     chunks_count = 0
+    wall_timed_out = False
 
-    with urllib.request.urlopen(req, timeout=max(REQUEST_TIMEOUT_S, 600)) as resp:
-        for raw_line in resp:
-            line = raw_line.decode("utf-8", errors="replace").strip()
-            if not line or not line.startswith("data:"):
-                continue
-            data_str = line[5:].strip()
-            if data_str == "[DONE]":
-                break
-            evt = json.loads(data_str)
-            if isinstance(evt.get("timings"), dict):
-                timings = evt["timings"]
-            if isinstance(evt.get("usage"), dict):
-                usage = evt["usage"]
-            choices = evt.get("choices") or []
-            if choices:
-                delta = choices[0].get("delta") or {}
-                piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
-                if piece:
-                    chunks_count += 1
-                    if t_first_token is None:
-                        t_first_token = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+            for raw_line in resp:
+                if time.perf_counter() > deadline:
+                    wall_timed_out = True
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+                evt = json.loads(data_str)
+                if isinstance(evt.get("timings"), dict):
+                    timings = evt["timings"]
+                if isinstance(evt.get("usage"), dict):
+                    usage = evt["usage"]
+                choices = evt.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    piece = (delta.get("content") or "") + (delta.get("reasoning_content") or "")
+                    if piece:
+                        chunks_count += 1
+                        if t_first_token is None:
+                            t_first_token = time.perf_counter()
+    except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+        if isinstance(exc, urllib.error.URLError) and not isinstance(getattr(exc, "reason", None), (TimeoutError, socket.timeout)):
+            raise
+        wall_timed_out = True
 
     t_end = time.perf_counter()
     total_ms = (t_end - t_start) * 1000.0
     client_ttft_ms = ((t_first_token - t_start) * 1000.0) if t_first_token is not None else total_ms
 
     prompt_n = int(timings.get("prompt_n") or usage.get("prompt_tokens") or session.tokenize_count(effective_prompt))
-    predicted_n = int(timings.get("predicted_n") or usage.get("completion_tokens") or max(1, chunks_count))
+    predicted_n = int(timings.get("predicted_n") or usage.get("completion_tokens") or chunks_count)
     cache_n = int(timings.get("cache_n") or 0)
     prompt_ms = float(timings.get("prompt_ms") or client_ttft_ms)
     predicted_ms = float(timings.get("predicted_ms") or max(1.0, total_ms - client_ttft_ms))
 
     prefill_tok_s = float(timings.get("prompt_per_second") or (prompt_n / max(prompt_ms / 1000.0, 1e-6)))
-    decode_tok_s = float(timings.get("predicted_per_second") or (predicted_n / max(predicted_ms / 1000.0, 1e-6)))
+    decode_tok_s = float(timings.get("predicted_per_second") or (predicted_n / max(predicted_ms / 1000.0, 1e-6))) if predicted_n > 0 else 0.0
 
     return {
         "prompt_tokens": prompt_n,
@@ -1669,14 +1927,17 @@ def run_single_speed_trial(
         "server_prompt_ms": round(prompt_ms, 1),
         "server_decode_ms": round(predicted_ms, 1),
         "wall_total_ms": round(total_ms, 1),
+        "timed_out": wall_timed_out,
     }
 
 
 def run_frente1_speed_benchmark(
     session: LlamaServerSession,
     reps: int = SPEED_REPS,
+    probe_only: bool = False,
+    min_decode_tok_s: float = SPEED_MIN_DECODE_TOK_S,
 ) -> Dict[str, Any]:
-    \"\"\"Executa warmup + 3 repetições em ~1K (controle) e ~12K (cenário real Hermes), reportando medianas.\"\"\"
+    \"\"\"Executa Frente 1 (completa com aborto precoce ou probe curto de 1 geração) e grava JSON no Drive.\"\"\"
     out_file = SPEED_OUT_DIR / f"{session.candidate.model_id}.json"
     if RESUME_COMPLETED_RUNS and out_file.exists():
         cached = json.loads(out_file.read_text(encoding="utf-8"))
@@ -1684,59 +1945,129 @@ def run_frente1_speed_benchmark(
         return cached
 
     sampler = ResourceSampler(target_pid=session.proc.pid if session.proc else None).start()
+    runs_1k: List[Dict[str, Any]] = []
+    runs_12k: List[Dict[str, Any]] = []
+    tokens_1k = 0
+    tokens_12k = 0
+    status = "completed"
+    abort_reason = ""
+
     try:
         prompt_1k, tokens_1k = build_calibrated_benchmark_prompt(session, PROMPT_CONTROL_TOKENS, "CONTROLE_1K")
-        prompt_12k, tokens_12k = build_calibrated_benchmark_prompt(session, PROMPT_REAL_TOKENS, "REAL_HERMES_12K")
-        print(f"[FRENTE 1] Prompts calibrados: controle={tokens_1k} tokens | cenário real={tokens_12k} tokens")
 
-        # Warmup curto descartado (inicializa kernels cuBLAS/FlashAttention sem contaminar Rep 1)
-        _ = run_single_speed_trial(session, "Responda apenas OK.", max_tokens=16, rep_nonce="warmup")
-
-        runs_1k: List[Dict[str, Any]] = []
-        runs_12k: List[Dict[str, Any]] = []
-
-        for r in range(1, reps + 1):
-            m1 = run_single_speed_trial(
-                session, prompt_1k, max_tokens=DECODE_TOKENS, rep_nonce=f"{session.candidate.model_id}-1k-r{r}"
-            )
-            runs_1k.append(m1)
+        if probe_only:
             print(
-                f"  [1K  rep {r}/{reps}] prefill={m1['prefill_tok_s']:.1f} tok/s | "
-                f"decode={m1['decode_tok_s']:.2f} tok/s | TTFT={m1['ttft_ms']:.0f} ms | cache_n={m1['cached_tokens']}"
+                f"[PROBE CURTO] {session.candidate.display_name}: 1 geração de {GLIMMER_PROBE_TOKENS} tokens @ "
+                f"~{tokens_1k}t (timeout={GLIMMER_PROBE_TIMEOUT_S}s, corte={GLIMMER_PROBE_MIN_TOK_S} tok/s) ..."
             )
-
-        for r in range(1, reps + 1):
-            m12 = run_single_speed_trial(
-                session, prompt_12k, max_tokens=DECODE_TOKENS, rep_nonce=f"{session.candidate.model_id}-12k-r{r}"
+            m_probe = run_single_speed_trial(
+                session,
+                prompt_1k,
+                max_tokens=GLIMMER_PROBE_TOKENS,
+                rep_nonce=f"{session.candidate.model_id}-probe",
+                timeout_s=GLIMMER_PROBE_TIMEOUT_S,
             )
-            runs_12k.append(m12)
+            runs_1k.append(m_probe)
             print(
-                f"  [12K rep {r}/{reps}] prefill={m12['prefill_tok_s']:.1f} tok/s | "
-                f"decode={m12['decode_tok_s']:.2f} tok/s | TTFT={m12['ttft_ms']:.0f} ms | cache_n={m12['cached_tokens']}"
+                f"  [PROBE] prefill={m_probe['prefill_tok_s']:.1f} tok/s | decode={m_probe['decode_tok_s']:.2f} tok/s | "
+                f"TTFT={m_probe['ttft_ms']:.0f} ms | timed_out={m_probe['timed_out']}"
             )
+            if m_probe["timed_out"] or m_probe["decode_tok_s"] < GLIMMER_PROBE_MIN_TOK_S:
+                status = "probe_aborted_too_slow"
+                abort_reason = (
+                    f"Probe curto abaixo do corte: decode={m_probe['decode_tok_s']:.2f} tok/s "
+                    f"(corte={GLIMMER_PROBE_MIN_TOK_S}, timed_out={m_probe['timed_out']})."
+                )
+            else:
+                status = "probe_passed"
+                abort_reason = (
+                    f"Probe curto passou ({m_probe['decode_tok_s']:.2f} tok/s >= {GLIMMER_PROBE_MIN_TOK_S}); "
+                    "bateria completa omitida em modo GLIMMER_PROBE_ONLY=True para economizar cota."
+                )
+        else:
+            prompt_12k, tokens_12k = build_calibrated_benchmark_prompt(session, PROMPT_REAL_TOKENS, "REAL_HERMES_12K")
+            print(f"[FRENTE 1] Prompts calibrados: controle={tokens_1k} tokens | cenário real={tokens_12k} tokens")
+
+            w = run_single_speed_trial(
+                session, "Responda apenas OK.", max_tokens=16, rep_nonce="warmup", timeout_s=SPEED_WARMUP_TIMEOUT_S
+            )
+            if w["timed_out"]:
+                status = "early_aborted"
+                abort_reason = f"Warmup de 16 tokens estourou {SPEED_WARMUP_TIMEOUT_S}s; abortando Frente 1 cedo."
+                print(f"  [ABORT CEDO] {abort_reason}")
+            else:
+                for r in range(1, reps + 1):
+                    m1 = run_single_speed_trial(
+                        session,
+                        prompt_1k,
+                        max_tokens=DECODE_TOKENS,
+                        rep_nonce=f"{session.candidate.model_id}-1k-r{r}",
+                        timeout_s=SPEED_TRIAL_TIMEOUT_1K_S,
+                    )
+                    runs_1k.append(m1)
+                    print(
+                        f"  [1K  rep {r}/{reps}] prefill={m1['prefill_tok_s']:.1f} tok/s | "
+                        f"decode={m1['decode_tok_s']:.2f} tok/s | TTFT={m1['ttft_ms']:.0f} ms | "
+                        f"cache_n={m1['cached_tokens']} | timed_out={m1['timed_out']}"
+                    )
+                    if m1["timed_out"] or m1["decode_tok_s"] < min_decode_tok_s:
+                        status = "early_aborted"
+                        abort_reason = (
+                            f"Aborto precoce em 1K rep {r}: decode={m1['decode_tok_s']:.2f} tok/s "
+                            f"(< {min_decode_tok_s} ou timed_out={m1['timed_out']})."
+                        )
+                        print(f"  [ABORT CEDO] {abort_reason}")
+                        break
+
+                if status == "completed":
+                    for r in range(1, reps + 1):
+                        m12 = run_single_speed_trial(
+                            session,
+                            prompt_12k,
+                            max_tokens=DECODE_TOKENS,
+                            rep_nonce=f"{session.candidate.model_id}-12k-r{r}",
+                            timeout_s=SPEED_TRIAL_TIMEOUT_12K_S,
+                        )
+                        runs_12k.append(m12)
+                        print(
+                            f"  [12K rep {r}/{reps}] prefill={m12['prefill_tok_s']:.1f} tok/s | "
+                            f"decode={m12['decode_tok_s']:.2f} tok/s | TTFT={m12['ttft_ms']:.0f} ms | "
+                            f"cache_n={m12['cached_tokens']} | timed_out={m12['timed_out']}"
+                        )
+                        if m12["timed_out"]:
+                            status = "early_aborted"
+                            abort_reason = f"Aborto precoce em 12K rep {r}: timeout > {SPEED_TRIAL_TIMEOUT_12K_S}s."
+                            print(f"  [ABORT CEDO] {abort_reason}")
+                            break
     finally:
         hw_stats = sampler.stop()
+
+    def _med(items: List[Dict[str, Any]], key: str, digits: int = 2) -> float:
+        return round(statistics.median(x[key] for x in items), digits) if items else 0.0
 
     result = {
         "model_id": session.candidate.model_id,
         "display_name": session.candidate.display_name,
         "is_ruler": session.candidate.is_ruler,
+        "status": status,
+        "abort_reason": abort_reason,
+        "probe_only": probe_only,
         "ngl_used": session.ngl_used,
         "ctx_size": CTX_SIZE,
         "kv_cache_type": KV_CACHE_TYPE,
-        "reps": reps,
-        "decode_target_tokens": DECODE_TOKENS,
+        "reps": 1 if probe_only else reps,
+        "decode_target_tokens": GLIMMER_PROBE_TOKENS if probe_only else DECODE_TOKENS,
         "temperature": SPEED_TEMPERATURE,
         "seed": SPEED_SEED,
         "calibrated_tokens_1k": tokens_1k,
         "calibrated_tokens_12k": tokens_12k,
         "median": {
-            "prefill_1k_tok_s": round(statistics.median(x["prefill_tok_s"] for x in runs_1k), 2),
-            "prefill_12k_tok_s": round(statistics.median(x["prefill_tok_s"] for x in runs_12k), 2),
-            "decode_1k_tok_s": round(statistics.median(x["decode_tok_s"] for x in runs_1k), 2),
-            "decode_12k_tok_s": round(statistics.median(x["decode_tok_s"] for x in runs_12k), 2),
-            "ttft_1k_ms": round(statistics.median(x["ttft_ms"] for x in runs_1k), 1),
-            "ttft_12k_ms": round(statistics.median(x["ttft_ms"] for x in runs_12k), 1),
+            "prefill_1k_tok_s": _med(runs_1k, "prefill_tok_s", 2),
+            "prefill_12k_tok_s": _med(runs_12k, "prefill_tok_s", 2),
+            "decode_1k_tok_s": _med(runs_1k, "decode_tok_s", 2),
+            "decode_12k_tok_s": _med(runs_12k, "decode_tok_s", 2),
+            "ttft_1k_ms": _med(runs_1k, "ttft_ms", 1),
+            "ttft_12k_ms": _med(runs_12k, "ttft_ms", 1),
         },
         "hardware": hw_stats,
         "raw_runs_1k": runs_1k,
@@ -2710,8 +3041,9 @@ def execute_candidate_pipeline(
     external_base_url: Optional[str] = None,
     run_speed: bool = True,
     run_quality: bool = True,
+    probe_only: bool = False,
 ) -> None:
-    \"\"\"Executa staging local -> sobe llama-server 1x -> Frente 1 -> Frente 2 -> limpa /content SSD.\"\"\"
+    \"\"\"Executa staging streaming sem poluir cache -> sobe llama-server 1x -> Frente 1 (ou probe) -> Frente 2 -> limpa /content.\"\"\"
     global ACTIVE_GPU_BENCH_SECONDS
     if candidate.excluded_from_speed and run_speed:
         print(f"[EXCLUÍDO DA FRENTE 1] {candidate.display_name}: {candidate.exclusion_reason}")
@@ -2736,30 +3068,55 @@ def execute_candidate_pipeline(
             llama_lib_dir=llama_libs,
             external_base_url=external_base_url,
         ) as session:
+            speed_res: Optional[Dict[str, Any]] = None
             if run_speed:
-                ALL_SPEED_RESULTS[candidate.model_id] = run_frente1_speed_benchmark(session)
+                speed_res = run_frente1_speed_benchmark(session, probe_only=probe_only)
+                ALL_SPEED_RESULTS[candidate.model_id] = speed_res
             if run_quality:
-                ALL_QUALITY_RESULTS[candidate.model_id] = run_frente2_quality_suite(session)
+                if speed_res is not None and speed_res.get("status") in ("early_aborted", "probe_aborted_too_slow"):
+                    print(
+                        f"[FRENTE 2 PULADA] {candidate.display_name} abortou cedo na Frente 1 "
+                        f"({speed_res.get('abort_reason')}); economizando cota."
+                    )
+                else:
+                    ALL_QUALITY_RESULTS[candidate.model_id] = run_frente2_quality_suite(session)
     finally:
         ACTIVE_GPU_BENCH_SECONDS += (time.time() - t_gpu_start)
         if external_base_url is None:
             cleanup_staged_models()
 
 
-def run_wave_1(external_urls_by_model: Optional[Dict[str, str]] = None) -> None:
+def run_wave_1(
+    external_urls_by_model: Optional[Dict[str, str]] = None,
+    glimmer_probe_only: bool = GLIMMER_PROBE_ONLY,
+) -> None:
+    \"\"\"Ordem enxuta pós-incidentes: (1) limitadores ANTES de qualquer staging -> (2) Qwen4 completo -> (3) Glimmer probe curto.\"\"\"
     if external_urls_by_model is None and not SMOKE_TEST_PASSED:
         raise RuntimeError(
             "ABORTADO: o smoke test da Célula 5B ainda não foi aprovado (SMOKE_TEST_PASSED=False). "
             "Execute a Célula 5B para validar flags (--help) e subida /health antes de iniciar staging ou medições."
         )
+    wave1 = [c for c in MODEL_CATALOG if c.wave == 1]
+    # Prioridade absoluta: régua Qwen4 primeiro (único MoE viável em 7 GB VRAM + 14 GiB RAM), depois Glimmer
+    wave1.sort(key=lambda c: (0 if c.is_ruler else 1, c.model_id))
+
     try:
         VRAM_LIMITER.start()
         print(f"[LIMITER VRAM] {VRAM_LIMITER.status_note}")
+        # Sempre sobe o balão ANTES do staging (com Cached baixo) para eliminar competição com 23+ GB de page cache (Incidente 3)
         RAM_CONTROLLER.start()
         print(f"[LIMITER RAM ] {RAM_CONTROLLER.status_note}")
-        for cand in [c for c in MODEL_CATALOG if c.wave == 1]:
+
+        for cand in wave1:
             ext_url = (external_urls_by_model or {}).get(cand.model_id)
-            execute_candidate_pipeline(cand, external_base_url=ext_url, run_speed=True, run_quality=True)
+            is_glimmer_probe = (not cand.is_ruler) and glimmer_probe_only
+            execute_candidate_pipeline(
+                cand,
+                external_base_url=ext_url,
+                run_speed=True,
+                run_quality=not is_glimmer_probe,
+                probe_only=is_glimmer_probe,
+            )
     finally:
         RAM_CONTROLLER.stop()
         VRAM_LIMITER.stop()
@@ -2810,18 +3167,19 @@ def generate_workbench_reports(
         f"# Relatório da Bancada Hermes — `{RUN_ID}`",
         "",
         f"- **Orçamento simulado:** VRAM `<= {VRAM_CAP_MIB} MiB` (~7 GiB) · RAM útil `<= {RAM_CAP_MIB} MiB` (~14 GiB) · Contexto `{CTX_SIZE}` (`{KV_CACHE_TYPE}`)",
-        f"- **Binário único GGUF:** `ggml-org/llama.cpp {LLAMA_CPP_TAG}` · `reasoning_effort={REASONING_EFFORT}` · `seed={SPEED_SEED}`",
+        f"- **Binário único GGUF:** `ggml-org/llama.cpp {LLAMA_CPP_TAG}` · `reasoning_effort={REASONING_EFFORT}` · `seed={SPEED_SEED}` · `reps={SPEED_REPS}` · `decode={DECODE_TOKENS}t`",
         "- **Convenção de razão (régua Qwen4 = `1.00x`):** em `tok/s`, **`> 1.00x` = mais rápido que o Qwen4** (`candidato / Qwen4`); em `TTFT (ms)`, **`< 1.00x` = menor latência até o 1º token** (`TTFT_candidato / TTFT_Qwen4`).",
         "",
-        "## Frente 1 — Velocidade Relativa (Mediana de 3 Repetições, Sequencial)",
+        f"## Frente 1 — Velocidade Relativa (Mediana de até {SPEED_REPS} Repetições, Sequencial)",
         "",
-        "| Modelo | `ngl` usado | Prefill ~1K (tok/s · razão) | Prefill ~12K (tok/s · razão) | Decode 512t @12K (tok/s · razão) | TTFT ~1K (ms · razão) | TTFT ~12K (ms · razão) | Pico VRAM (MiB) | Pico RAM Efetiva (MiB) |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        f"| Modelo | Status | `ngl` usado | Prefill ~1K (tok/s · razão) | Decode ~1K (tok/s · razão) | Prefill ~12K (tok/s · razão) | Decode {DECODE_TOKENS}t @12K (tok/s · razão) | TTFT ~1K (ms · razão) | TTFT ~12K (ms · razão) | Pico VRAM (MiB) | Pico RAM Efetiva (MiB) |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     csv_rows = [
-        "model_id,display_name,ngl_used,prefill_1k_tok_s,prefill_1k_ratio,prefill_12k_tok_s,prefill_12k_ratio,"
-        "decode_12k_tok_s,decode_12k_ratio,ttft_1k_ms,ttft_1k_ratio,ttft_12k_ms,ttft_12k_ratio,peak_vram_mib,peak_ram_mib"
+        "model_id,display_name,status,ngl_used,prefill_1k_tok_s,prefill_1k_ratio,decode_1k_tok_s,decode_1k_ratio,"
+        "prefill_12k_tok_s,prefill_12k_ratio,decode_12k_tok_s,decode_12k_ratio,ttft_1k_ms,ttft_1k_ratio,"
+        "ttft_12k_ms,ttft_12k_ratio,peak_vram_mib,peak_ram_mib,abort_reason"
     ]
 
     ordered_ids = [c.model_id for c in MODEL_CATALOG if c.model_id in speed_results]
@@ -2829,31 +3187,51 @@ def generate_workbench_reports(
         if mid not in ordered_ids:
             ordered_ids.append(mid)
 
+    status_notes: List[str] = []
     for mid in ordered_ids:
         sr = speed_results[mid]
         med = sr["median"]
         hw = sr["hardware"]
-        p1_r = _fmt_ratio(med["prefill_1k_tok_s"], r_med.get("prefill_1k_tok_s", 0.0))
-        p12_r = _fmt_ratio(med["prefill_12k_tok_s"], r_med.get("prefill_12k_tok_s", 0.0))
-        dec_r = _fmt_ratio(med["decode_12k_tok_s"], r_med.get("decode_12k_tok_s", 0.0))
-        t1_r = _fmt_ratio(med["ttft_1k_ms"], r_med.get("ttft_1k_ms", 0.0), higher_is_better=False)
-        t12_r = _fmt_ratio(med["ttft_12k_ms"], r_med.get("ttft_12k_ms", 0.0), higher_is_better=False)
+        st = sr.get("status", "completed")
+        has_12k = bool(sr.get("raw_runs_12k")) or (med.get("prefill_12k_tok_s", 0.0) > 0.0)
+
+        p1_r = _fmt_ratio(med.get("prefill_1k_tok_s", 0.0), r_med.get("prefill_1k_tok_s", 0.0))
+        d1_r = _fmt_ratio(med.get("decode_1k_tok_s", 0.0), r_med.get("decode_1k_tok_s", 0.0))
+        t1_r = _fmt_ratio(med.get("ttft_1k_ms", 0.0), r_med.get("ttft_1k_ms", 0.0), higher_is_better=False)
+
+        if has_12k:
+            p12_r = _fmt_ratio(med.get("prefill_12k_tok_s", 0.0), r_med.get("prefill_12k_tok_s", 0.0))
+            dec_r = _fmt_ratio(med.get("decode_12k_tok_s", 0.0), r_med.get("decode_12k_tok_s", 0.0))
+            t12_r = _fmt_ratio(med.get("ttft_12k_ms", 0.0), r_med.get("ttft_12k_ms", 0.0), higher_is_better=False)
+            p12_cell = f"`{med.get('prefill_12k_tok_s', 0.0):.1f}` (`{p12_r}`)"
+            d12_cell = f"`{med.get('decode_12k_tok_s', 0.0):.2f}` (`{dec_r}`)"
+            t12_cell = f"`{med.get('ttft_12k_ms', 0.0):.0f}` (`{t12_r}`)"
+        else:
+            p12_r = dec_r = t12_r = "n/a"
+            p12_cell = d12_cell = t12_cell = "—"
 
         md_lines.append(
-            f"| {sr['display_name']} | `{sr['ngl_used']}` | "
-            f"`{med['prefill_1k_tok_s']:.1f}` (`{p1_r}`) | "
-            f"`{med['prefill_12k_tok_s']:.1f}` (`{p12_r}`) | "
-            f"`{med['decode_12k_tok_s']:.2f}` (`{dec_r}`) | "
-            f"`{med['ttft_1k_ms']:.0f}` (`{t1_r}`) | "
-            f"`{med['ttft_12k_ms']:.0f}` (`{t12_r}`) | "
+            f"| {sr['display_name']} | `{st}` | `{sr['ngl_used']}` | "
+            f"`{med.get('prefill_1k_tok_s', 0.0):.1f}` (`{p1_r}`) | "
+            f"`{med.get('decode_1k_tok_s', 0.0):.2f}` (`{d1_r}`) | "
+            f"{p12_cell} | {d12_cell} | "
+            f"`{med.get('ttft_1k_ms', 0.0):.0f}` (`{t1_r}`) | {t12_cell} | "
             f"`{hw['peak_vram_mib']:.0f}` | `{hw['peak_effective_ram_mib']:.0f}` |"
         )
+        abort_txt = str(sr.get("abort_reason", "")).replace('"', "'")
+        if abort_txt:
+            status_notes.append(f"- **{sr['display_name']} (`{st}`):** {abort_txt}")
         csv_rows.append(
-            f'{mid},"{sr["display_name"]}","{sr["ngl_used"]}",'
-            f"{med['prefill_1k_tok_s']:.2f},{p1_r},{med['prefill_12k_tok_s']:.2f},{p12_r},"
-            f"{med['decode_12k_tok_s']:.2f},{dec_r},{med['ttft_1k_ms']:.1f},{t1_r},{med['ttft_12k_ms']:.1f},{t12_r},"
-            f"{hw['peak_vram_mib']:.1f},{hw['peak_effective_ram_mib']:.1f}"
+            f'{mid},"{sr["display_name"]}","{st}","{sr["ngl_used"]}",'
+            f"{med.get('prefill_1k_tok_s', 0.0):.2f},{p1_r},{med.get('decode_1k_tok_s', 0.0):.2f},{d1_r},"
+            f"{med.get('prefill_12k_tok_s', 0.0):.2f},{p12_r},{med.get('decode_12k_tok_s', 0.0):.2f},{dec_r},"
+            f"{med.get('ttft_1k_ms', 0.0):.1f},{t1_r},{med.get('ttft_12k_ms', 0.0):.1f},{t12_r},"
+            f'{hw["peak_vram_mib"]:.1f},{hw["peak_effective_ram_mib"]:.1f},"{abort_txt}"'
         )
+
+    if status_notes:
+        md_lines.append("")
+        md_lines.extend(status_notes)
 
     excluded = [c for c in MODEL_CATALOG if c.excluded_from_speed]
     if excluded:
@@ -2903,8 +3281,8 @@ def generate_workbench_reports(
             "",
             "### Auditoria de Expurgo de Page Cache (Staging -> Servidor)",
             "",
-            "| Modelo | Mecanismo | `Cached` antes (MiB) | `Cached` depois (MiB) | Delta liberado (MiB) | Efeito verificável |",
-            "|---|---|---:|---:|---:|---|",
+            "| Modelo | Mecanismo | `Cached` pré-cópia (MiB) | `Cached` pós-evict (MiB) | Delta evict (MiB) | Cresc. líquido (MiB) | Efeito verificável |",
+            "|---|---|---:|---:|---:|---:|---|",
         ])
         any_bias_risk = False
         for mid, ev in eviction_log.items():
@@ -2913,17 +3291,33 @@ def generate_workbench_reports(
             if ev.get("qwen4_bias_warning") or ev.get("mechanism") == "none":
                 any_bias_risk = True
             md_lines.append(
-                f"| {disp} | `{ev.get('mechanism', 'none')}` | `{ev.get('cached_before_mib', 0.0):.1f}` | "
-                f"`{ev.get('cached_after_mib', 0.0):.1f}` | `{ev.get('cached_delta_mib', 0.0):+.1f}` | `{eff}` |"
+                f"| {disp} | `{ev.get('mechanism', 'none')}` | "
+                f"`{ev.get('cached_before_copy_mib', ev.get('cached_before_mib', 0.0)):.1f}` | "
+                f"`{ev.get('cached_after_mib', 0.0):.1f}` | "
+                f"`{ev.get('cached_delta_mib', 0.0):+.1f}` | "
+                f"`{ev.get('cached_net_growth_mib', 0.0):+.1f}` | `{eff}` |"
             )
         if any_bias_risk:
             md_lines.append("")
             md_lines.append(
                 "> **Nota de viés a favor do Qwen4 (régua `1,0`):** o expurgo de page cache após o staging não "
-                "produziu redução verificável em `/proc/meminfo` (`Cached`) ou nenhum mecanismo teve permissão no "
+                "produziu redução/contenção verificável em `/proc/meminfo` (`Cached`) ou nenhum mecanismo teve permissão no "
                 "container. Páginas da tabela N-gram do Qwen4 podem ter permanecido aquecidas fora do cgroup de 14 GiB, "
                 "favorecendo artificialmente a régua `1,0`."
             )
+
+    known_caveats = [
+        "Prova de expurgo de page cache fraca no Colab: `/proc/sys/vm/drop_caches` é somente leitura no container e `posix_fadvise(DONTNEED)` não garante limpeza de buffers internos do `drive-fs` (FUSE); o delta de `Cached` reduz mas não elimina 100% o risco de viés a favor da tabela N-gram do Qwen4.",
+        "Trava de RAM cobre apenas o servidor (ou é cooperativa no balão): no modo `cgroup_v2`, apenas o PID do `llama-server` é limitado; no fallback de processo-balão (caso real do Colab), o teto de ~14 GiB é cooperativo via `MemAvailable` e headroom do cgroup pai, sem isolamento rígido por processo.",
+        "Sucesso do CUDA MPS inferido sem probe destrutivo de OOM: a ativação de `CUDA_MPS_PINNED_DEVICE_MEM_LIMIT` (~7 GiB) é inferida por código de saída `0` e `cuMemGetInfo_v2`, sem forçar alocação acima de 7 GiB para provar OOM (`--fit-target` atua como segunda barreira).",
+        "Downloads sem checksum SHA-256 fixo: tanto os modelos GGUF do Hugging Face quanto o binário pré-compilado `llama.cpp b13732` confiam na integridade de transporte (TLS/Xet), sem verificação manual de hash SHA-256 pinado no notebook.",
+    ]
+    md_lines.extend([
+        "",
+        "## Ressalvas Metodológicas e Limitações Conhecidas",
+        "",
+        *[f"- {c}" for c in known_caveats],
+    ])
 
     report_md_path = RUN_DIR / "RELATORIO_BANCADA.md"
     speed_csv_path = RUN_DIR / "frente1_velocidade_relativa.csv"
@@ -2946,6 +3340,7 @@ def generate_workbench_reports(
                     for mid, eps in quality_results.items()
                 },
                 "staging_cache_eviction": eviction_log,
+                "known_caveats": known_caveats,
                 "excluded_models": [
                     {"model_id": c.model_id, "display_name": c.display_name, "reason": c.exclusion_reason}
                     for c in excluded

@@ -399,28 +399,37 @@ class WorkbenchNotebookTests(unittest.TestCase):
             th.start()
             try:
                 base_url = f"http://127.0.0.1:{port}"
-                ns["run_wave_1"](external_urls_by_model={
-                    "glimmer-1.5-ora-3.1bpw": base_url,
-                    "qwen4-35b-a3b-ora-2.6bpw": base_url,
-                })
+                ns["run_wave_1"](
+                    external_urls_by_model={
+                        "glimmer-1.5-ora-3.1bpw": base_url,
+                        "qwen4-35b-a3b-ora-2.6bpw": base_url,
+                    },
+                    glimmer_probe_only=False,
+                )
                 out_paths = ns["generate_workbench_reports"](ns["ALL_SPEED_RESULTS"], ns["ALL_QUALITY_RESULTS"])
                 quota = ns["build_quota_consumption_report"]()
             finally:
                 srv.shutdown()
                 srv.server_close()
 
-            # Verifica bloqueio de cache_prompt e ignore_eos na Frente 1
+            # Verifica ordem Qwen4 primeiro e bloqueio de cache_prompt / ignore_eos na Frente 1
             self.assertGreaterEqual(len(srv.speed_requests), 12)
+            self.assertEqual(srv.speed_requests[0]["model"], "qwen4-35b-a3b-ora-2.6bpw")
             for req in srv.speed_requests:
                 self.assertFalse(req["cache_prompt"])
                 self.assertTrue(req["ignore_eos"])
 
-            # Verifica tabela Markdown com razão correta contra Qwen4 = 1.00x
+            # Verifica tabela Markdown com razão correta contra Qwen4 = 1.00x e as 4 ressalvas permanentes
             md_txt = out_paths["markdown"].read_text(encoding="utf-8")
             self.assertIn("`1.50x`", md_txt)  # prefill 12K Glimmer 900 / Qwen4 600 = 1.50x
             self.assertIn("`0.60x`", md_txt)  # decode Glimmer 24 / Qwen4 40 = 0.60x
             self.assertIn("`1.00x`", md_txt)  # régua Qwen4
             self.assertIn("Exclusão justificada (Mistral 5 Nano 95B", md_txt)
+            self.assertIn("Ressalvas Metodológicas e Limitações Conhecidas", md_txt)
+            self.assertIn("Prova de expurgo de page cache fraca", md_txt)
+            self.assertIn("Trava de RAM cobre apenas o servidor", md_txt)
+            self.assertIn("Sucesso do CUDA MPS inferido sem probe", md_txt)
+            self.assertIn("Downloads sem checksum SHA-256 fixo", md_txt)
 
             # Todos os 5 testes dos 2 modelos devem ter passado e salvado JSON + MD
             for mid in ("glimmer-1.5-ora-3.1bpw", "qwen4-35b-a3b-ora-2.6bpw"):
@@ -431,6 +440,8 @@ class WorkbenchNotebookTests(unittest.TestCase):
                     self.assertTrue((ns["TRANSCRIPTS_OUT_DIR"] / f"{mid}__{ep['test_id']}.json").exists())
                     self.assertTrue((ns["TRANSCRIPTS_OUT_DIR"] / f"{mid}__{ep['test_id']}.md").exists())
 
+            summary = json.loads(out_paths["json"].read_text(encoding="utf-8"))
+            self.assertEqual(len(summary["known_caveats"]), 4)
             self.assertTrue((ns["RUN_DIR"] / "estimativa_cota_colab.json").exists())
             self.assertEqual(len(quota["estimated_compute_units_consumed_range"]), 2)
 
@@ -500,7 +511,9 @@ class WorkbenchNotebookTests(unittest.TestCase):
             self.assertIn(cand1.model_id, evict_log)
             rec = evict_log[cand1.model_id]
             self.assertIn("posix_fadvise_dontneed", rec["mechanism"])
+            self.assertIn("stream_fdatasync_fadvise", rec["mechanism"])
             self.assertEqual(rec["fadvise_files_ok"], 1)
+            self.assertEqual(rec["source_files_evicted"], 1)
             self.assertTrue((ns["RUN_DIR"] / "staging_cache_eviction.json").exists())
 
             # Simula cenário sem efeito verificável e confere se o relatório emite a nota de viés a favor do Qwen4
@@ -610,6 +623,7 @@ class WorkbenchNotebookTests(unittest.TestCase):
                 step_mib=64,
                 startup_timeout_s=15.0,
                 meminfo_reader=lambda: {"MemAvailable": 51000.0},
+                cgroup_headroom_reader=lambda: None,
             )
             ctrl_a._try_enable_cgroup_v2 = lambda: (False, "simulado_sem_cgroup_v2")
             with self.assertRaises(RuntimeError) as ctx_a:
@@ -626,6 +640,7 @@ class WorkbenchNotebookTests(unittest.TestCase):
                 step_mib=32,
                 startup_timeout_s=15.0,
                 meminfo_reader=lambda: {"MemAvailable": 204000.0},
+                cgroup_headroom_reader=lambda: None,
             )
             ctrl_b._try_enable_cgroup_v2 = lambda: (False, "simulado_sem_cgroup_v2")
             with self.assertRaises(RuntimeError) as ctx_b:
@@ -637,6 +652,203 @@ class WorkbenchNotebookTests(unittest.TestCase):
 
             # Confirma também que KERNEL_SAFETY_MIB padrão foi elevado para >= 2048 MiB
             self.assertGreaterEqual(ns["KERNEL_SAFETY_MIB"], 2048)
+
+    def test_incident2_balloon_stops_cleanly_at_memavailable_floor(self) -> None:
+        """Reproduz o Incidente 2 (MemAvailable caindo ~1,75x mais rápido que o alocado) e prova parada limpa no piso."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_drive = Path(td) / "drive"
+            tmp_scratch = Path(td) / "scratch"
+            ns = load_notebook_namespace(tmp_drive, tmp_scratch)
+
+            # Simula o meminfo inicial real do Incidente 2: MemAvailable = 50.473 MiB
+            fake_meminfo = Path(td) / "fake_meminfo"
+            fake_meminfo.write_text(
+                f"MemTotal:       {52213 * 1024} kB\n"
+                f"MemAvailable:   {50473 * 1024} kB\n"
+                f"Cached:         {1024 * 1024} kB\n",
+                encoding="utf-8",
+            )
+
+            RamCapController = ns["RamCapController"]
+            ctrl = RamCapController(
+                target_usable_mib=14336,
+                kernel_safety_mib=2048,
+                step_mib=64,
+                floor_tolerance_mib=512,
+                startup_timeout_s=20.0,
+                meminfo_path=str(fake_meminfo),
+                cgroup_headroom_reader=lambda: None,
+            )
+            ctrl._try_enable_cgroup_v2 = lambda: (False, "simulado_sem_cgroup_v2")
+
+            try:
+                # Fator 1.75 reproduz a queda acelerada observada no Incidente 2 (17.408 alocados -> queda ~30.000 MiB)
+                ctrl.start(simulate_fast_drop_factor=1.75)
+                self.assertEqual(ctrl.mode, "ram_balloon")
+                self.assertIsNotNone(ctrl.balloon_proc)
+                self.assertIsNone(ctrl.balloon_proc.poll())
+                # Parou cedo no piso (~19.200 MiB) em vez de exigir todo o excedente pré-calculado (34.089 MiB)
+                self.assertGreater(ctrl.balloon_locked_mib, 0)
+                self.assertLess(ctrl.balloon_locked_mib, 34089)
+                remaining_eff = 50473.0 - ctrl.balloon_locked_mib * 1.75
+                self.assertGreaterEqual(remaining_eff, 16384 - 256)
+                self.assertLessEqual(remaining_eff, 16384 + 512)
+            finally:
+                ctrl.stop()
+            self.assertIsNone(ctrl.balloon_proc)
+
+    def test_incident3_streaming_eviction_and_cgroup_headroom_guard(self) -> None:
+        """Valida as 3 mitigações do Incidente 3: balão antes do staging, cópia streaming (src+dst) e guarda de cgroup pai."""
+        nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+        cell8_src = "".join("".join(c["source"]) for c in nb["cells"] if c["id"] == "cell-08-run-wave1")
+        run_wave1_src = cell8_src[cell8_src.index("def run_wave_1("):]
+        self.assertLess(
+            run_wave1_src.index("RAM_CONTROLLER.start()"),
+            run_wave1_src.index("execute_candidate_pipeline("),
+            "RAM_CONTROLLER.start() precisa rodar ANTES do staging/execute_candidate_pipeline!",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_drive = Path(td) / "drive"
+            tmp_scratch = Path(td) / "scratch"
+            ns = load_notebook_namespace(tmp_drive, tmp_scratch)
+
+            # 1) Cópia em streaming com janelas de fdatasync + fadvise(DONTNEED) em src e dst
+            src_file = Path(td) / "big_src.gguf"
+            dst_file = Path(td) / "big_dst.gguf"
+            payload = (b"QWEN4_NGRAM_BLOCK_" * 250000)[: 4 * 1024 * 1024]  # 4 MiB exatos
+            self.assertEqual(len(payload), 4 * 1024 * 1024)
+            src_file.write_bytes(payload)
+            stats = ns["stream_copy_without_cache_pollution"](src_file, dst_file, chunk_mib=1, evict_window_mib=2)
+            self.assertEqual(stats["bytes_copied"], len(payload))
+            self.assertEqual(dst_file.read_bytes(), payload)
+            self.assertGreaterEqual(stats["streaming_evict_windows"], 2)
+
+            # 2) Guarda de headroom do cgroup pai: simula exatamente o Incidente 3 onde MemAvailable=31.857 MiB
+            # parecia folgado com Cached=38.674,8 MiB, mas o cgroup pai já estava perto do piso (16.400 MiB)
+            RamCapController = ns["RamCapController"]
+            ctrl = RamCapController(
+                target_usable_mib=14336,
+                kernel_safety_mib=2048,
+                step_mib=64,
+                startup_timeout_s=15.0,
+                meminfo_reader=lambda: {"MemAvailable": 31857.0, "Cached": 38674.8},
+                cgroup_headroom_reader=lambda: 16400.0,
+            )
+            ctrl._try_enable_cgroup_v2 = lambda: (False, "simulado_sem_cgroup_v2")
+            ctrl.start()
+            self.assertEqual(ctrl.mode, "native_budget")
+            self.assertIsNone(ctrl.balloon_proc)
+
+    def test_lean_measurement_qwen4_first_glimmer_probe_and_sse_deadline(self) -> None:
+        """Valida o desenho enxuto padrão (Qwen4 completo -> Glimmer probe curto com corte) e deadline SSE real."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp_drive = Path(td) / "drive"
+            tmp_scratch = Path(td) / "scratch"
+            # Carrega sem sobrescrever SPEED_REPS / DECODE_TOKENS para verificar defaults reais do notebook
+            nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+            env_backup = os.environ.copy()
+            os.environ["HERMES_SKIP_AUTORUN"] = "1"
+            os.environ["HERMES_DRIVE_ROOT"] = str(tmp_drive)
+            os.environ["HERMES_LOCAL_SCRATCH"] = str(tmp_scratch)
+            os.environ["HERMES_RUN_ID"] = "test_lean_run"
+            os.environ["HERMES_PROMPT_1K_TOKENS"] = "128"
+            os.environ["HERMES_PROMPT_12K_TOKENS"] = "512"
+            mod = types.ModuleType("_hermes_lean_test_mod")
+            sys.modules["_hermes_lean_test_mod"] = mod
+            ns = mod.__dict__
+            try:
+                for cell in nb["cells"]:
+                    if cell["cell_type"] == "code":
+                        exec(compile("".join(cell["source"]), f"<{cell['id']}>", "exec"), ns)
+            finally:
+                os.environ.clear()
+                os.environ.update(env_backup)
+
+            # Defaults enxutos pós-incidentes
+            self.assertEqual(ns["SPEED_REPS"], 2)
+            self.assertEqual(ns["DECODE_TOKENS"], 256)
+            self.assertTrue(ns["GLIMMER_PROBE_ONLY"])
+            self.assertEqual(ns["GLIMMER_PROBE_TOKENS"], 64)
+            self.assertEqual(ns["GLIMMER_PROBE_TIMEOUT_S"], 180)
+
+            srv = MockLlamaServer(("127.0.0.1", 0), mode="good")
+            # Simula Glimmer 30B denso lerdo sob 7 GB VRAM (0.8 tok/s < corte 2.0 tok/s)
+            srv.per_model_speed["glimmer-1.5-ora-3.1bpw"]["decode"] = 0.8
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                ns["run_wave_1"](external_urls_by_model={
+                    "glimmer-1.5-ora-3.1bpw": base_url,
+                    "qwen4-35b-a3b-ora-2.6bpw": base_url,
+                })
+                out_paths = ns["generate_workbench_reports"](ns["ALL_SPEED_RESULTS"], ns["ALL_QUALITY_RESULTS"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # Qwen4 rodou completo (Frente 1 + 5 testes Frente 2)
+            q_speed = ns["ALL_SPEED_RESULTS"]["qwen4-35b-a3b-ora-2.6bpw"]
+            self.assertEqual(q_speed["status"], "completed")
+            self.assertEqual(len(q_speed["raw_runs_1k"]), 2)
+            self.assertEqual(len(q_speed["raw_runs_12k"]), 2)
+            self.assertEqual(len(ns["ALL_QUALITY_RESULTS"]["qwen4-35b-a3b-ora-2.6bpw"]), 5)
+
+            # Glimmer rodou só probe curto de 64t em 1K, classificou abaixo do corte e pulou Frente 2
+            g_speed = ns["ALL_SPEED_RESULTS"]["glimmer-1.5-ora-3.1bpw"]
+            self.assertEqual(g_speed["status"], "probe_aborted_too_slow")
+            self.assertEqual(len(g_speed["raw_runs_1k"]), 1)
+            self.assertEqual(len(g_speed["raw_runs_12k"]), 0)
+            self.assertNotIn("glimmer-1.5-ora-3.1bpw", ns["ALL_QUALITY_RESULTS"])
+
+            md_txt = out_paths["markdown"].read_text(encoding="utf-8")
+            self.assertIn("`probe_aborted_too_slow`", md_txt)
+            self.assertIn("Ressalvas Metodológicas e Limitações Conhecidas", md_txt)
+
+            # Verifica deadline de relógio real no loop SSE (servidor pingando chunks devagar não trava)
+            class SlowDripHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *a: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length:
+                        self.rfile.read(length)
+                    if self.path.startswith("/slots/"):
+                        b = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(b)))
+                        self.end_headers()
+                        self.wfile.write(b)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    import time as _t
+                    try:
+                        for i in range(40):
+                            ch = {"choices": [{"delta": {"content": f"tok{i} "}, "finish_reason": None}]}
+                            self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            _t.sleep(0.12)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+
+            slow_srv = http.server.HTTPServer(("127.0.0.1", 0), SlowDripHandler)
+            slow_port = slow_srv.server_address[1]
+            slow_th = threading.Thread(target=slow_srv.serve_forever, daemon=True)
+            slow_th.start()
+            try:
+                cand = ns["MODEL_CATALOG"][0]
+                sess = ns["LlamaServerSession"](cand, None, None, None, external_base_url=f"http://127.0.0.1:{slow_port}")
+                trial = ns["run_single_speed_trial"](sess, "Teste lento", max_tokens=64, rep_nonce="slow", timeout_s=0.35)
+                self.assertTrue(trial["timed_out"])
+            finally:
+                slow_srv.shutdown()
+                slow_srv.server_close()
 
     def test_smoke_test_default_timeout_600_and_local_staging_priority(self) -> None:
         import inspect

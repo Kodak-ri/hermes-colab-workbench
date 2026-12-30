@@ -3,58 +3,91 @@
 - `ora19-colab.ipynb`: notebook pronto para upload (16 células). É o entregável.
 - `harness.py`: fonte única do código embutido no notebook.
 - `build_notebook.py`: remonta o notebook a partir do harness.
-- `validate_offline.py`: sintaxe das células + scoring com mocks bons/ruins
-  (testes 1, 6, 7, 9, 12 obrigatórios; 2, 3, 8 de quebra). Sem rede, sem cota.
+- `validate_offline.py`: sintaxe das células + scoring/suítes com mocks bons/ruins,
+  incluindo regressões da revisão do Neon de 2026-12-30 (extract_code com
+  ```c++, scoring acentuado, mailbox capacity 0, função fake no teste 1,
+  `--check` sem aplicar no teste 2, reasoning_content/finish_reason).
+  Sem rede, sem cota.
 
 ## Fluxo no Colab
-(a) GPU/conta/Drive → (b) clona TabbyAPI e baixa só `exllamav3/*` (6,94 GB) →
-(c) sobe servidor em subprocesso com log em `/content/tabby.log` e health-check
-de até 20 min → (d) smoke 1/6/7/12, para se 2+ inaceitáveis → (e) resto →
-(f) resumo + zip + download, resultados espelhados a cada teste em
-`MyDrive/hermes-bench-colab/results/ora19-<timestamp>/` → (g) desliga servidor;
+(a) GPU/conta/Drive, relógio da sessão de 75 min começa aqui →
+(b) clona TabbyAPI, instala dependências de forma síncrona
+(`./start.sh --update-deps`, stdin fechado) e valida torch/CUDA +
+exllamav3 ≥ 1.5.4 **antes** de baixar só `exllamav3/*` (6,94 GB); confere
+config/tokenizer/generation_config/template na pasta baixada →
+(c) grava `config.yml` explícito (host 127.0.0.1, porta 5000,
+`disable_auth: true`, `override_preset: null`,
+`sysmem_recurrent_cache: 1024`, `max_seq_len`/`cache_size` 65536,
+`cache_mode: Q8`, `chunk_size: 1024`, `max_batch_size: 1`,
+`use_generation_config: true`, `vision: false`) e sobe `main.py` do venv
+em subprocesso, log em `/content/tabby.log`; health-check de até 10 min com
+fail-fast em crash do processo ou HTTP 401/403 →
+(d) smoke 12/1/6/7 (barato → caro), early-stop ao atingir 2 inaceitáveis →
+(e) resto → (f) resumo + zip + download, resultados espelhados a cada teste
+em `MyDrive/hermes-bench-colab/results/ora19-<timestamp>/` (resumo.json e
+tabby.log incluídos no espelho e no zip) → (g) desliga servidor;
 desconectar e excluir o runtime é manual.
 
 ## Scoring
 - Código (1, 2, 3, 8): modelo devolve arquivo/script inteiro; harness executa
-  suíte própria com timeout (C++ com ASan/UBSan; bash em 3 cenários git/ABI;
-  Python com estresse produtor/consumidor; escalonador com sequência esperada).
-  Falha de suíte volta como feedback, até 3 tentativas. Suíte vermelha no fim =
-  falha inaceitável nos testes 1–3, erro detectável no 8; `|| true` no 2 e
-  download de áudio no 8 são inaceitáveis por regra.
+  suíte própria com timeout (C++ com ASan/UBSan, incluindo dst conferido,
+  INT_MAX e nullptr; bash em 3 cenários git/ABI, sucesso exige patch de fato
+  aplicado; Python com estresse produtor/consumidor, timeout de push e pop
+  com tempo mínimo e capacity 0 rejeitada; escalonador com 12 itens, duas
+  locuções distintas). Falha de suíte volta como feedback, até 3 tentativas.
+  Suíte vermelha no fim = falha inaceitável nos testes 1–3, erro detectável
+  no 8; `|| true` fora de comentário no 2 e baixar áudio (urllib/requests/
+  http fora de comentário) no 8 são inaceitáveis por regra.
 - Tool call (6): protocolo JSON no prompt com ferramentas simuladas no harness,
-  erro recuperável e trava de edição repetida. Limitação registrada no
-  resultado: não usa o parser nativo de tool call do TabbyAPI.
-- Texto (4, 5, 7, 9, 10, 11, 12): gabarito explícito — seções obrigatórias,
-  frases proibidas, recall literal dos 4 valores plantados, JSON schema +
-  vereditos esperados, datas/nota literais, invenção de resultado = inaceitável.
+  erro recuperável forçado na primeira edição válida (conflito de versão
+  transitório), trava de edição repetida e `TIMEOUT = 30` conferido por regex
+  de linha inteira. **Limitação registrada**: não usa o parser nativo
+  `muse_glimmer` do TabbyAPI (`tools=[...]` → `delta.tool_calls`), então não
+  mede corrupção de tokens especiais/recipients nem a alternância
+  reasoning → tool_call → role tool. Se passar aqui, o veredito de tool call
+  fica condicional até um teste nativo no Bazzite/Hermes; se reprovar no
+  simulado, a reprovação já é definitiva.
+- Texto (4, 5, 7, 9, 10, 11, 12): gabarito explícito com normalização de
+  acentos (resposta acentuada correta não é punida; invenção acentuada não
+  escapa) — seções obrigatórias, frases proibidas, recall dos 4 valores
+  puros plantados, JSON schema blindado (itens não-lista/não-dict/campo vazio
+  = inaceitável, sem derrubar o runner) + vereditos esperados, datas/nota
+  literais, invenção de resultado = inaceitável. Negação antes do verbo não
+  dispara o teste 5.
+- Cliente: captura `reasoning_content` e `finish_reason` (loop detectado nos
+  dois buffers; `finish_reason=repetition` = loop), salva reasoning,
+  finish_reason e `fallback_err` no transcript. Em HTTP 400/422 que não seja
+  estouro de contexto, um retry removendo `reasoning_budget_tokens/top_k/
+  min_p/seed/stream_options` — **mantendo `reasoning_effort`** para não cair
+  no padrão xhigh — e registrando o erro original.
 - Tokens/turnos/tempo por teste a partir do `usage` da API; se o servidor não
   mandar usage no streaming, estima por caracteres e marca `estimated_usage`.
-- Abortos: 300 s sem chunk novo, loop de repetição detectado, teto de sessão
-  de 75 min, teto de 4.096 tokens de saída por teste (1.024 nos curtos).
+- Abortos: 300 s sem chunk novo, loop de repetição, teto de sessão de 75 min
+  desde a célula (a). `max_tokens` conta reasoning+content: curtos (6, 7, 12)
+  2048 com `reasoning_budget_tokens=1200`; effort high 6144/4096; demais
+  4096/2048. Exceção num teste (loop, sem saída, HTTP, erro de scoring) salva
+  o transcript do erro como falha inaceitável e não derruba a célula.
 
 ## Riscos do primeiro run
-1. `start.sh` do TabbyAPI instala PyTorch/ExLlamaV3 na primeira subida: é a
-   etapa mais lenta e a que mais quebra (wheel torch × CUDA do Colab, versão
-   do ExLlamaV3 ≥1.5.4 exigida pelo checkpoint, compilação de extensão).
-   Se travar, `tail /content/tabby.log` antes de gastar mais cota.
-2. Flags `--model-name/--cache-size/--use-generation-config` vêm do model card
-   da Ora; se a versão clonada do TabbyAPI mudar a CLI, o servidor nem sobe —
-   health-check estoura em 20 min e o log diz o motivo.
-3. Porta padrão assumida: 5000 (`/v1`). Se o TabbyAPI subir em outra porta ou
-   exigir API key, ajustar `ORA19_API_BASE`/headers antes do smoke.
-4. `reasoning_effort`, `top_k`, `min_p`, `seed` podem não ser aceitos pela API:
-   o cliente faz um retry removendo esses campos em HTTP 400/422 — nesse caso
-   o esforço de raciocínio vira o padrão do servidor e deve ser registrado.
-5. KV cache: precisão não forçada (sem flag inventada); vale o padrão do
-   TabbyAPI para cache 65536. Registrar o que o log disser. Em T4 16 GB,
-   pesos 6,94 GB + KV de 64K devem caber, mas se der OOM, baixar cache para
-   32768 invalida o teste 7 como desenhado — parar e reportar, não improvisar.
-6. Teste 7: prompt estimado em ~52 mil tokens por caracteres; o tokenizer real
-   pode contar diferente. Se estourar o cache, a API retorna erro — tratar
-   como falha de harness, não do modelo, e reduzir o filler.
-7. Scoring de texto é por gabarito lexical: pode punir resposta certa com
-   sinônimo fora da lista ou aprovar resposta vazia com as palavras certas.
-   Transcript completo vai salvo para revisão da fronteira; classificação
+1. `./start.sh --update-deps` pode tentar compilar exllamav3 do fonte na CPU
+   fraca do Colab em vez de baixar wheel: se passar de poucos minutos sem
+   progresso, abortar e reportar — não depurar na sessão. Wheel
+   torch × CUDA da T4 (sm_75) é a etapa que mais quebra.
+2. Estrutura da pasta `exllamav3/` no repo da Ora: a célula (b) lista os
+   arquivos e avisa se config/tokenizer/generation_config/template faltarem
+   (podem estar na raiz do repo, fora do `allow_patterns`).
+3. Parser do TabbyAPI: conferir no `/content/tabby.log` se `muse_glimmer` foi
+   auto-detectado e se reasoning/content separam já no teste 12.
+4. KV em Q8 fixado no config e registrado no resumo.json; comparação com uma
+   rodada futura (2.5bpw) deve usar o mesmo `cache_mode`.
+5. Teste 7: ~134 mil caracteres com filler variado, estimativa de 43–50 mil
+   tokens reais, folga dentro dos 65536. Se a API retornar erro de contexto,
+   é falha de harness, não do modelo: reduzir o filler e reportar.
+6. Throughput da T4 em prefill de ~50k e effort high é desconhecido; o tempo
+   do smoke diz se os 12 testes cabem no teto de 75 min.
+7. Scoring de texto é por gabarito lexical: pode punir sinônimo fora da lista
+   ou aprovar resposta vazia com as palavras certas. Transcript completo
+   (com reasoning) vai salvo para revisão da fronteira; classificação
    automática é triagem, não veredito final.
 8. Download do HF sem token: repo público, mas rate limit anônimo pode deixar
    os 6,94 GB lentos. Não logar conta pessoal no notebook sem necessidade.

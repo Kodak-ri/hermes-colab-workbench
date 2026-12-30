@@ -35,24 +35,55 @@ if MONTAR_DRIVE:
 else:
     print("Sem Drive: resultados so no zip final. Baixe antes de desligar.")
 '''),
-md("## (b) Instalar/validar TabbyAPI + ExLlamaV3 ANTES de baixar so `exllamav3/*`"),
-code('''import subprocess, os, sys
+md("## (b) Instalar TabbyAPI no Python do Colab (sem venv/start.sh) e baixar so `exllamav3/*`"),
+code('''import subprocess, os, sys, shutil, time
+# Rota oficial do exemplo Colab do TabbyAPI: pip install .[cu12] no Python do
+# Colab e python main.py. O start.sh/venv falhou em 2026-12-30 (exit 1 em 54 s;
+# na 2a execucao o import no venv falhou sem stderr visivel). Sem venv: o extra
+# cu12 traz torch+exllamav3 em wheels casados (pode trocar o torch do Colab).
+def run(cmd, timeout_s=900):
+    print("$", " ".join(cmd), flush=True)
+    t0 = time.time(); tail = []
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    try:
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            tail.append(line); tail = tail[-60:]
+            if time.time() - t0 > timeout_s:
+                proc.kill(); proc.wait()
+                raise RuntimeError("timeout de %ds em: %s\\n%s" % (timeout_s, cmd[0], "".join(tail)))
+    finally:
+        if proc.poll() is None: proc.kill()
+    rc = proc.wait()
+    print("[rc=%d em %.0fs]" % (rc, time.time() - t0), flush=True)
+    if rc != 0:
+        raise RuntimeError("comando falhou rc=%d: %s\\n--- ultimas linhas ---\\n%s"
+                           % (rc, " ".join(cmd), "".join(tail)))
+print("python", sys.version)
+try:
+    import torch
+    print("torch pre-instalado", torch.__version__, "cuda", torch.version.cuda,
+          "disponivel", torch.cuda.is_available())
+except Exception as e:
+    print("torch pre-instalado ilegivel:", repr(e))
 os.chdir("/content")
-if not os.path.exists("tabbyAPI"):
-    subprocess.run(["git","clone","--depth","1",
-                    "https://github.com/theroyallab/tabbyAPI"], check=True)
+if not os.path.exists("tabbyAPI/pyproject.toml"):
+    if os.path.exists("tabbyAPI"): shutil.rmtree("tabbyAPI")
+    run(["git","clone","--depth","1","https://github.com/theroyallab/tabbyAPI"], 300)
 os.chdir("/content/tabbyAPI")
-# Instala dependencias de forma sincrona ANTES de gastar tempo baixando 6,94 GB.
-# Se tentar compilar exllamav3 do fonte por minutos, abortar e reportar (nao depurar na sessao).
-subprocess.run(["./start.sh","--update-deps"], stdin=subprocess.DEVNULL, check=True)
-py = "/content/tabbyAPI/venv/bin/python" if os.path.exists("/content/tabbyAPI/venv/bin/python") else sys.executable
-subprocess.run([py,"-c",
-    "import torch, exllamav3; "
-    "print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), 'exl3', exllamav3.__version__); "
-    "assert torch.cuda.is_available(), 'CUDA indisponivel'; "
-    "v = tuple(int(x) for x in exllamav3.__version__.split('.')[:3]); "
-    "assert v >= (1, 5, 4), f'exllamav3 {v} < 1.5.4'"], check=True)
-subprocess.run([sys.executable,"-m","pip","install","-q","huggingface_hub"], check=True)
+if os.path.isdir("venv"):  # resto da tentativa com start.sh; nao usar
+    shutil.rmtree("venv"); print("venv antigo removido")
+run([sys.executable,"-m","pip","install","-U",".[cu12]","huggingface_hub"], 1200)
+# Valida em subprocesso limpo (traceback inteiro na saida) ANTES do download.
+run([sys.executable,"-c",
+     "import torch, exllamav3; "
+     "print('torch', torch.__version__, 'cuda', torch.version.cuda, "
+     "'disponivel', torch.cuda.is_available(), 'exl3', exllamav3.__version__); "
+     "assert torch.cuda.is_available(), 'CUDA indisponivel'; "
+     "print('gpu', torch.cuda.get_device_name(0), torch.cuda.get_device_capability(0)); "
+     "v = tuple(int(x) for x in exllamav3.__version__.split('+')[0].split('.')[:3]); "
+     "assert v >= (1, 5, 4), f'exllamav3 {v} < 1.5.4'"], 600)
 from huggingface_hub import snapshot_download
 snapshot_download("oracomputing/Muse-Glimmer-1.5-30B-Ora-1.9bpw-OR",
                   allow_patterns=["exllamav3/*"],
@@ -64,7 +95,7 @@ for esperado in ("config.json", "tokenizer.json", "generation_config.json"):
 print("chat_template:", [a for a in arquivos if "template" in a] or "nenhum arquivo de template listado")
 '''),
 md("## (c) Subir servidor (config.yml explicito, subprocesso, log, health-check fail-fast)"),
-code('''import subprocess, os, time, pathlib
+code('''import subprocess, os, sys, time, pathlib
 os.chdir("/content/tabbyAPI")
 pathlib.Path("config.yml").write_text("""network:
   host: 127.0.0.1
@@ -84,7 +115,7 @@ model:
   use_generation_config: true
   vision: false
 """)
-py = "/content/tabbyAPI/venv/bin/python" if os.path.exists("/content/tabbyAPI/venv/bin/python") else "python3"
+py = sys.executable  # mesmo Python do Colab onde a celula (b) instalou
 log = open("/content/tabby.log","ab")
 server = subprocess.Popen([py, "main.py"], stdin=subprocess.DEVNULL,
                           stdout=log, stderr=subprocess.STDOUT)

@@ -11,15 +11,17 @@
 
 ## Fluxo no Colab
 (a) GPU/conta/Drive, relógio da sessão de 75 min começa aqui →
-(b) clona TabbyAPI, instala dependências de forma síncrona
-(`./start.sh --update-deps`, stdin fechado) e valida torch/CUDA +
-exllamav3 ≥ 1.5.4 **antes** de baixar só `exllamav3/*` (6,94 GB); confere
+(b) clona TabbyAPI e instala no Python do Colab, sem venv/start.sh
+(`pip install -U .[cu12] huggingface_hub`, rota do exemplo Colab oficial do
+TabbyAPI; todo subprocesso imprime stdout/stderr e falha com as últimas
+linhas), valida torch/CUDA + exllamav3 ≥ 1.5.4 em subprocesso limpo
+**antes** de baixar só `exllamav3/*` (6,94 GB); confere
 config/tokenizer/generation_config/template na pasta baixada →
 (c) grava `config.yml` explícito (host 127.0.0.1, porta 5000,
 `disable_auth: true`, `override_preset: null`,
 `sysmem_recurrent_cache: 1024`, `max_seq_len`/`cache_size` 65536,
 `cache_mode: Q8`, `chunk_size: 1024`, `max_batch_size: 1`,
-`use_generation_config: true`, `vision: false`) e sobe `main.py` do venv
+`use_generation_config: true`, `vision: false`) e sobe `main.py` com o Python do Colab
 em subprocesso, log em `/content/tabby.log`; health-check de até 10 min com
 fail-fast em crash do processo ou HTTP 401/403 →
 (d) smoke 12/1/6/7 (barato → caro), early-stop ao atingir 2 inaceitáveis →
@@ -69,10 +71,21 @@ desconectar e excluir o runtime é manual.
   o transcript do erro como falha inaceitável e não derruba a célula.
 
 ## Riscos do primeiro run
-1. `./start.sh --update-deps` pode tentar compilar exllamav3 do fonte na CPU
-   fraca do Colab em vez de baixar wheel: se passar de poucos minutos sem
-   progresso, abortar e reportar — não depurar na sessão. Wheel
-   torch × CUDA da T4 (sm_75) é a etapa que mais quebra.
+1. Instalação: a rota `./start.sh --update-deps` (venv) falhou no run de
+   2026-12-30 (exit 1 em 54 s; 2ª execução passou do start.sh e o import de
+   torch/exllamav3 no venv falhou em 2,7 s sem stderr visível; ~13 min de T4
+   queimados, nenhum teste rodou). Causa provável: start.sh cria venv
+   procurando Python/uv próprios e instala torch+exllamav3 do zero, ignorando
+   o ambiente do Colab (Python 3.13, torch 2.14.1+cu130); o venv resultante
+   ficou sem os pacotes ou com wheel incompatível. Correção: rota oficial do
+   exemplo Colab do TabbyAPI, `pip install -U .[cu12]` no Python do Colab
+   (extra cu12 traz torch+exllamav3 em wheels casados, pode trocar o torch
+   pré-instalado), sem venv, saída de todo subprocesso impressa e validação
+   em subprocesso limpo antes do download. Risco residual: o pin de
+   torch/exllamav3 do extra cu12 pode mudar (rolling release, sem pin de
+   commit) e wheel × sm_75 continua sendo a etapa que mais quebra; se o pip
+   passar de ~10 min ou falhar, a causa agora sai na célula — abortar e
+   reportar, não depurar na sessão.
 2. Estrutura da pasta `exllamav3/` no repo da Ora: a célula (b) lista os
    arquivos e avisa se config/tokenizer/generation_config/template faltarem
    (podem estar na raiz do repo, fora do `allow_patterns`).

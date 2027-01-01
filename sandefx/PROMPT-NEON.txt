@@ -1,0 +1,14 @@
+PROMPT PARA O NEON (Antigravity) — análise SandeFX × vise-skate-ps5
+
+Contexto: o vise-skate-ps5 é um port de mod de skate para PS5 (jailbreak), com injeção de pose do personagem, IPC/mailbox entre host e console e câmera/streaming. O Eletron está auditando o fonte GPL do SandeFX (mod Sandevistan para GTA VI PC sobre VODKA/VISE), que reconstrói afterimages 3D do jogador a partir de snapshots de pose. O relatório da auditoria será publicado junto deste prompt no GitHub público (pasta sandefx/), com trechos relevantes do fonte.
+
+Sua tarefa, one-shot:
+1. Leia o RELATORIO.md da auditoria e os trechos de fonte publicados.
+2. Responda, com arquivo/linha quando citar código:
+   a. Como o SandeFX captura a pose (hook, estrutura, offsets, frequência)?
+   b. Como reaplica/renderiza a pose capturada? Há validação de limites/índices de ossos?
+   c. O que disso transfere conceitualmente para injeção de pose no PS5 e o que é específico de PC/DX12/VODKA e não transfere?
+   d. Há técnica de coexistência de hooks, sincronização ou IPC aproveitável para o mailbox do vise?
+   e. Liste até 5 propostas concretas para o vise-skate-ps5, cada uma com: o que mudar, onde, risco e como testar sem console (host-only) vs. só no PS5.
+3. Não proponha copiar código GPL para dentro do vise sem sinalizar a implicação de licença; prefira descrever a técnica.
+4. Entregue em português, direto, separando fato do código, inferência e proposta. Sem inventar offset que não esteja no fonte.
